@@ -199,6 +199,80 @@ backend and builds a new one, so reacquire ``sim.backend_manager.backend`` and i
 recreate selections, after a model rebuild. Solver-specific generalized- and
 maximal-coordinate conventions remain authoritative.
 
+Branch a running simulation with SimRewind
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+SimRewind saves the state needed to continue physics with new commands. For example, a
+grasp search can advance to first contact once, then try several closures from that contact.
+Playing back recorded poses only displays the recorded motion. Reissuing commands from reset
+simulates the entire approach again.
+
+Use the existing MuJoCo-Warp checkpoint adapter with a live Newton solver. The example
+assumes four independent replicas with identical parameters, object ordering and coordinate
+frames. Bind the state and control buffers that the solver will read on the next step.
+When using separate output buffers, copy the completed state back into the bound input
+with ``state.assign(output)`` after each step.
+
+.. code-block:: python
+
+    from isaaclab.simrewind import SimRewind
+    from isaaclab_newton.checkpoints import MuJoCoWarpCheckpoint
+    from isaaclab_newton.simrewind import NewtonRewindBackend
+
+    adapter = MuJoCoWarpCheckpoint(solver)
+    backend = NewtonRewindBackend(adapter, state, control, replicated_worlds=True)
+    rewind = SimRewind(backend, require_repeatable=True)
+
+    # After completing step 40, capture all four worlds.
+    contact = rewind.capture(tick=40)
+    # After a trial, resume the original batch in place.
+    tick = rewind.restore(contact, expected_tick=40)
+    # Start independent trials in destinations 0 and 2 from source 2.
+    tick = rewind.restore_worlds(
+        [(contact, 2), (contact, 0), (contact, 2), (contact, 1)], expected_tick=40
+    )
+
+Each pair supplies one destination in order. Sources can come from several checkpoints in
+the same session at the same tick. The caller must ensure that their histories are compatible.
+Leave ``replicated_worlds`` disabled for whole-scene restore. The layout checks cannot detect
+every per-world change in physics parameters or coordinate frames.
+
+* Use awake rigid bodies, per-step input synchronization and one execution stream. Capture
+  and restore outside CUDA graph capture. Check capacity overflow at every physics step.
+  Use ``wp.DeterministicMode.RUN_TO_RUN`` for repeatable trials on a fixed runtime and device.
+* Checkpoints own device memory. Release unused handles and create a new session after a
+  hard reset, solver replacement, buffer change or physics reconfiguration. Gathering runs on
+  the solver device. The checkpoint adapter also reads back data for validation.
+* Restore the application clock, controller history, Newton actuator state, external random
+  generators and sensor state separately before continuing. This solver-level API leaves
+  manager caches and recorder history under the caller's control. The single-environment HDF5
+  recorder retains its own file format and row numbering.
+
+Cables, cloth and soft bodies on a standalone VBD solver use
+``isaaclab_newton.checkpoints.VBDCheckpoint`` in place of the MuJoCo-Warp adapter.
+``isaaclab_newton.checkpoints.checkpoint_adapter`` picks the adapter for a live solver.
+Particles carry no solver state between steps. Rigid segments, such as the bodies of a
+cable, also carry their previous poses and joint multipliers, which the adapter saves.
+Set :attr:`~isaaclab_newton.physics.NewtonCfg.deterministic_mode` to ``"run_to_run"`` for
+repeatable trials. The VBD adapter restores whole scenes only, and rejects rigid contact
+history and tendons.
+
+A :class:`~isaaclab_newton.physics.coupling.CouplerProxyCfg` scene of MuJoCo-Warp and VBD
+entries, such as ``Isaac-Lift-Cable-Franka``, uses
+``isaaclab_newton.checkpoints.CoupledProxyCheckpoint``. It saves the shared state, each
+entry solver's carried state and the lagged proxy feedback. With
+:attr:`~isaaclab_newton.physics.NewtonCfg.deterministic_mode` set to ``"run_to_run"`` the
+entries and the proxy collision pipelines order their contacts, and the adapter reports
+repeatable trials. In the default mode a resumed run can differ from the original by
+floating-point rounding where several contacts act on one proxy. The
+adapter rejects entries stepped in place, VBD entries with particle self-contact, proxy joint
+mappings, custom proxy collision pipelines, proxy contact matching and proxy contacts refreshed
+less often than every step.
+
+Other engines can implement ``isaaclab.simrewind.Backend`` with ``capabilities``, ``capture``
+and ``restore``. Enable ``fanout`` only when the backend also implements ``restore_worlds``.
+Validate all requested state before writing to the live simulation.
+
 Authoritative references
 ~~~~~~~~~~~~~~~~~~~~~~~~
 

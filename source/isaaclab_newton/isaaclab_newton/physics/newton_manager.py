@@ -396,6 +396,15 @@ class NewtonManager(PhysicsManager):
         self._mark_transforms_changed()
         self.backend.invalidate_body_state(env_mask, consume_mask=consume_mask)
 
+    def notify_state_restored(self) -> None:
+        """Publish state and control that a checkpoint restore wrote in place.
+
+        Asset data and renderers read the restored state again. Unlike :meth:`invalidate_body_state`, the solver
+        is not reset, because the checkpoint restored its internal state too.
+        """
+        self.backend.timestamp += 1
+        self._mark_transforms_changed()
+
     def start_simulation(self) -> None:
         """Start simulation by finalizing model and initializing state.
 

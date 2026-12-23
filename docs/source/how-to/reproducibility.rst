@@ -82,9 +82,11 @@ Set :attr:`isaaclab_newton.physics.NewtonCfg.deterministic_mode` to
 selected mode to supported solver kernels and enables deterministic contact
 ordering in its collision pipeline. Deterministic execution can increase
 memory use and reduce simulation performance. XPBD and Featherstone support
-both modes. Steel and MJWarp on the GPU with
+both modes. Steel, VBD, and MJWarp on the GPU with
 :attr:`isaaclab_newton.physics.MJWarpSolverCfg.disable_sensors` set to ``True``
-support only ``"run_to_run"``. Requesting a mode the selected solver cannot
+support only ``"run_to_run"``, as does a proxy-coupled solver
+(:class:`isaaclab_newton.physics.coupling.CouplerProxyCfg`) whose entries all
+support it. Requesting a mode the selected solver cannot
 honor raises an error. MuJoCo on the CPU
 (:attr:`isaaclab_newton.physics.MJWarpSolverCfg.use_mujoco_cpu`) is already
 reproducible and is left unchanged. Set this attribute directly to request the
