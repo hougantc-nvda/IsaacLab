@@ -693,6 +693,67 @@ def test_proxy_selects_expected_outer_collision_pipeline(monkeypatch, case, expe
     assert proxy_cfg.proxies[0].bodies == ["{ENV_REGEX_NS}/Robot/hand"]
 
 
+def test_proxy_collision_pipeline_follows_the_deterministic_mode(monkeypatch):
+    """A proxy collision pipeline orders its contacts exactly when the solver runs in a deterministic mode."""
+    model = _FakeModel()
+    cfg, _, _ = _valid_proxy_setup()
+    monkeypatch.setattr(coupler, "SolverCoupledProxy", _RecordingProxy)
+    monkeypatch.setattr(coupler, "CollisionPipeline", lambda model_view, **kwargs: kwargs["deterministic"] != _NG)
+    proxies = [coupler._resolve_proxy(model, proxy, DEFAULT_ENV_TEMPLATE) for proxy in cfg.proxies]
+
+    ordered = {
+        mode: coupler._build_proxy_coupled_solver(model, [], proxies, cfg, mode)
+        .coupling.proxies[0]
+        .collision_pipeline("soft-view")
+        for mode in (_NG, wp.DeterministicMode.RUN_TO_RUN)
+    }
+
+    assert ordered == {_NG: False, wp.DeterministicMode.RUN_TO_RUN: True}
+
+
+def _proxy_cfg(*, rigid=None, soft=None, relaxation_mode="fixed") -> CouplerProxyCfg:
+    return CouplerProxyCfg(
+        entries=[
+            CouplerEntryCfg(name="rigid", solver_cfg=rigid or MJWarpSolverCfg()),
+            CouplerEntryCfg(name="soft", solver_cfg=soft or VBDSolverCfg()),
+        ],
+        proxies=[
+            CouplerProxyMappingCfg(
+                source="rigid", destination="soft", bodies=[1], proxy_relaxation_mode=relaxation_mode
+            )
+        ],
+    )
+
+
+def test_proxy_coupling_accepts_the_deterministic_mode_its_entries_support():
+    coupler._validate_deterministic_mode(_proxy_cfg(), wp.DeterministicMode.RUN_TO_RUN)
+    assert CouplerSolver.max_deterministic_mode == wp.DeterministicMode.RUN_TO_RUN
+
+
+@pytest.mark.parametrize(
+    ("cfg", "match"),
+    [
+        (
+            CouplerAdmmCfg(entries=[CouplerEntryCfg(name="entry", solver_cfg=XPBDSolverCfg())]),
+            "not supported by CouplerAdmmCfg",
+        ),
+        (_proxy_cfg(relaxation_mode="aitken"), "proxy_relaxation_mode='fixed'"),
+        (_proxy_cfg(soft=MPMSolverCfg()), "'soft', whose MPMSolverCfg"),
+    ],
+)
+def test_deterministic_mode_is_rejected_where_the_coupling_cannot_honor_it(cfg, match):
+    with pytest.raises(ValueError, match=match):
+        coupler._validate_deterministic_mode(cfg, wp.DeterministicMode.RUN_TO_RUN)
+
+
+def test_deterministic_mode_rejects_entries_colliding_through_the_shared_pipeline():
+    """Newton copies an entry's share of the shared contacts in thread order, which no mode makes repeatable."""
+    driver = CouplerSolver.__new__(CouplerSolver)
+
+    with pytest.raises(ValueError, match="shared collision pipeline"):
+        driver.create_collision_pipeline(deterministic=True)
+
+
 def test_admm_always_requests_outer_collision_pipeline(monkeypatch):
     model = _FakeModel()
     _, resolved_entries, _ = _valid_proxy_setup()

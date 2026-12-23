@@ -176,7 +176,10 @@ class NewtonCfg(PhysicsCfg):
        when its reproducibility guarantee is required.
 
     XPBD and Featherstone support both guarantees; MJWarp on the GPU (built with
-    its sensor stage disabled) and Steel support only ``"run_to_run"``. Newton
+    its sensor stage disabled), VBD and Steel support only ``"run_to_run"``, as does a
+    :class:`~isaaclab_newton.physics.coupling.CouplerProxyCfg` whose entries all support it,
+    whose proxies use fixed relaxation and whose colliding entries take their contacts from
+    proxy collision pipelines. Newton
     raises an error during solver initialization when the solver cannot honor
     the requested mode rather than silently running it without the guarantee.
     """

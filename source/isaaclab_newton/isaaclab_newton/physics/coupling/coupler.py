@@ -81,6 +81,29 @@ def _validate_cfg(cfg: CouplerCfg) -> None:
             raise NotImplementedError(f"CouplerEntryCfg {entry.name!r} {error}.")
 
 
+def _validate_deterministic_mode(cfg: CouplerCfg, mode: wp.DeterministicMode) -> None:
+    """Reject a determinism guarantee that the coupling scheme or one of its entries cannot honor."""
+    if mode == wp.DeterministicMode.NOT_GUARANTEED:
+        return
+    if not isinstance(cfg, CouplerProxyCfg):
+        raise ValueError(
+            f"Newton deterministic mode {mode.name} is not supported by {type(cfg).__name__}; only proxy coupling"
+            " (CouplerProxyCfg) honors it."
+        )
+    if any(proxy.proxy_relaxation_mode != "fixed" for proxy in cfg.proxies):
+        # Aitken relaxation sums its residuals in thread order.
+        raise ValueError(
+            f"Newton deterministic mode {mode.name} requires CouplerProxyMappingCfg.proxy_relaxation_mode='fixed'."
+        )
+    for entry in cfg.entries:
+        max_mode = entry.solver_cfg.class_type.max_deterministic_mode
+        if mode > max_mode:
+            raise ValueError(
+                f"Newton deterministic mode {mode.name} is not supported by CouplerEntryCfg {entry.name!r}, whose"
+                f" {type(entry.solver_cfg).__name__} supports at most {max_mode.name}."
+            )
+
+
 def _build_proxy_coupled_solver(
     model: Model,
     entries: list[SolverCoupled.Entry],
@@ -97,7 +120,11 @@ def _build_proxy_coupled_solver(
                 raise ValueError(
                     "Proxy collision pipelines do not support sdf_all_shapes or speculative_contact_gap_max."
                 )
-            values["collision_pipeline"] = partial(CollisionPipeline, **collision_cfg.to_pipeline_args())
+            values["collision_pipeline"] = partial(
+                CollisionPipeline,
+                **collision_cfg.to_pipeline_args(),
+                deterministic=deterministic_mode,
+            )
         proxies.append(SolverCoupledProxy.Proxy(**values))
     coupling_values = solver_kwargs(SolverCoupledProxy.Config, cfg, deterministic_mode)
     coupling_values["proxies"] = proxies
@@ -258,6 +285,9 @@ class CouplerSolver(NewtonSolver):
 
     contact_sensors = False
 
+    max_deterministic_mode = wp.DeterministicMode.RUN_TO_RUN
+    """Proxy coupling repeats run to run when every entry does; :meth:`build` rejects the other cases."""
+
     @classmethod
     def solver_classes(cls, cfg: CouplerCfg) -> tuple[type[SolverBase], ...]:
         return tuple(
@@ -280,6 +310,7 @@ class CouplerSolver(NewtonSolver):
         """
         cfg = self.cfg
         _validate_cfg(cfg)
+        _validate_deterministic_mode(cfg, mode)
         template = DEFAULT_ENV_TEMPLATE if env_template is None else env_template
         resolved_entries = [_resolve_entry(model, entry, template) for entry in cfg.entries]
         proxies: list[CouplerProxyMappingCfg] = []
@@ -341,6 +372,13 @@ class CouplerSolver(NewtonSolver):
 
     def create_collision_pipeline(self, **kwargs) -> CollisionPipeline:
         """Collide the whole model, or only :attr:`~CouplerCfg.outer_contact_entry`'s shape pairs."""
+        if kwargs.get("deterministic"):
+            # Newton copies each entry's share of these contacts into slots claimed in thread order.
+            raise ValueError(
+                "Newton deterministic mode is not supported by a coupled solver whose entries take contacts from the"
+                " shared collision pipeline. Give every colliding entry its contacts through a proxy collision"
+                " pipeline, or request deterministic_mode='not_guaranteed'."
+            )
         if self.cfg.outer_contact_entry is not None:
             # Shape IDs remain global: the full model's body bindings collide the shared state.
             kwargs["shape_pairs_filtered"] = self.native.view(self.cfg.outer_contact_entry).shape_contact_pairs

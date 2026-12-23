@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import warp as wp
 from newton import ModelBuilder, State, eval_ik
 from newton.solvers import SolverVBD
 
@@ -24,6 +25,7 @@ class VBDSolver(NewtonSolver):
     cfg: VBDSolverCfg
 
     solver_class = SolverVBD
+    max_deterministic_mode = wp.DeterministicMode.RUN_TO_RUN
 
     @classmethod
     def prepare_builder(cls, cfg: VBDSolverCfg, builder: ModelBuilder) -> None:
