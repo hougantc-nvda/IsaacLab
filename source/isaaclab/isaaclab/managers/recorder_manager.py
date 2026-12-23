@@ -90,6 +90,15 @@ class RecorderTerm(ManagerTermBase):
     User-defined callbacks.
     """
 
+    def recording_descriptor(self) -> dict | None:
+        """Describe this term's logical stream at first reset, or return None if unspecified.
+
+        Descriptors are JSON-compatible. Field shapes describe one stored row for one
+        environment, excluding the environment axis added for the recorder manager.
+        Describing a stream must not append samples or advance the simulation.
+        """
+        return None
+
     def record_pre_reset(self, env_ids: Sequence[int] | slice | None) -> tuple[str | None, torch.Tensor | dict | None]:
         """Record data at the beginning of env.reset() before reset is effective.
 

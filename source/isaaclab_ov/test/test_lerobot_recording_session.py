@@ -35,11 +35,13 @@ def session(tmp_path, *, max_control_bytes=1024, max_control_frames=100):
     class ShortBlocks(LeRobotMotionStream):
         chunk_steps = 2
 
+    sim = SimpleNamespace(step=0, is_playing=lambda: True)
+    sim.get_physics_step_count = lambda: sim.step
     env = SimpleNamespace(
         num_envs=1,
         device="cpu",
         physics_dt=0.01,
-        sim=SimpleNamespace(is_playing=lambda: True),
+        sim=sim,
         cfg=SimpleNamespace(
             decimation=1, sim=SimpleNamespace(dt=0.01, render_interval=1), scene=SimpleNamespace(num_envs=1)
         ),
@@ -73,6 +75,7 @@ def record(manager, value):
     manager.add_to_episodes("actions", torch.tensor([[value]], dtype=torch.float64))
     manager.add_to_episodes("observation.state", torch.tensor([[value - 1]], dtype=torch.float64))
     manager.record_post_physics_decimation_step()
+    manager._env.sim.step += 1  # Both control fields belong to the tick just recorded.
 
 
 def test_reset_snapshot_and_repeated_take_publication(tmp_path):
@@ -107,6 +110,8 @@ def test_reset_snapshot_and_repeated_take_publication(tmp_path):
         assert len(dataset) == len(actions)
         assert dataset[0]["action"].item() == actions[0]
         with closing(LeRobotEpisode(take)) as episode:
+            for field in ("actions", "observation.state"):
+                np.testing.assert_array_equal(episode.step_indices(field), np.arange(len(actions)))
             assert episode.read("actions", step=0).item() == actions[0]
             np.testing.assert_array_equal(episode["actions"].flatten(), actions)
     assert list((root / ".pending").iterdir()) == []
@@ -167,6 +172,8 @@ def test_failed_publication_retains_journal_and_can_retry(tmp_path, monkeypatch)
         with pytest.raises(OSError, match="cleanup failure"):
             manager.export_episodes()
     with closing(LeRobotEpisode(resolve_take(root))) as episode:
+        for field in ("actions", "observation.state"):
+            np.testing.assert_array_equal(episode.step_indices(field), [0, 1])
         assert episode.read("actions", step=1).item() == 4
     manager.export_episodes()
     manager.close()
@@ -204,4 +211,6 @@ def test_control_memory_limit_preserves_accepted_blocks(tmp_path, limit):
 
     assert LeRobotMotionStream.recover(root, journal.name)
     with closing(LeRobotEpisode(resolve_take(root))) as episode:
+        for field in ("actions", "observation.state"):
+            np.testing.assert_array_equal(episode.step_indices(field), [0, 1])
         np.testing.assert_array_equal(episode["actions"].flatten(), [1, 2])

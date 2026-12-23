@@ -84,23 +84,65 @@ Both lookups require an exact sample. Missing rows raise `KeyError`. A physics i
 The `lerobot` extra uses LeRobot 0.7.1. A recording session contains independently readable, camera-free takes under `takes/demo_N`, each with one standard control data file. A versioned `session.json` lists completed takes. The session root must be new; existing recordings are never overwritten. The application provides a pre-step recorder term called `observation.state` alongside the existing `actions` field. Supply one name per vector element in recorded order. Both fields must arrive together at a fixed integer control rate starting at step zero.
 
 ```python
-from isaaclab_ov.motion_recording import motion_recording_cfg
+from isaaclab.managers import RecorderTerm, RecorderTermCfg
+from isaaclab.utils import configclass
+from isaaclab_ov.motion_playback import RigidMotionPlayback
+from isaaclab_ov.motion_recording import MotionRecordingCfg, motion_recording_cfg
+
+# Single-environment task with one action and an articulation named "robot".
+state_descriptor = {
+    "stream": "joint_position",
+    "cadence": "pre_step",
+    "fields": [{"name": "observation.state", "shape": [1], "dtype": "float32"}],
+}
+
+
+class JointState(RecorderTerm):
+    def record_pre_step(self):
+        return "observation.state", self._env.scene["robot"].data.joint_pos[:, :1].float()
+
+    def recording_descriptor(self):
+        return state_descriptor
+
+
+@configclass
+class TaskRecordingCfg(MotionRecordingCfg):
+    record_state = RecorderTermCfg(class_type=JointState)
+
 
 cfg = motion_recording_cfg(
     output,
     storage="lerobot",
     cfg_type=TaskRecordingCfg,
+    enabled_terms=("record_motion", "record_actions", "record_state"),
     application_metadata={
+        "controller": "position-v1",
         "lerobot": {
-            "task": task_description,
-            "robot_type": robot_name,
-            "names": {"action": action_names, "observation.state": state_names},
+            "task": "Move the joint",
+            "robot_type": "single_joint",
+            "names": {"action": ["target_position"], "observation.state": ["joint_position"]},
         },
     },
 )
 ```
 
-Here `TaskRecordingCfg` extends `MotionRecordingCfg` with the state term and any checkpoint terms. Include the model and controller settings needed to validate resume in application metadata. The configuration factory only builds configuration; the writer reserves output when recording starts. Normal environment resets and close export the current take by default. Calling `recorder_manager.reset()` directly is an explicit discard; call `export_episodes()` first to retain it.
+Assign `cfg` to the task's recorder configuration before constructing the environment (`output` is a new `Path`). The application chooses the terms; omitting `enabled_terms` selects all terms on `cfg_type`. For poses alone, use the default HDF5 storage and `enabled_terms=("record_motion",)`. Neither motion-only recording nor visual playback needs Newton. An optional `stream_adapter` selects the asynchronous sample adapter, not the terms.
+
+At first reset the motion recorder writes `serialization.version = 1` and `serialization.terms` in the header. Keys are active term names: a disabled term is absent; an active term returning `None` is present as `null`. These are logical declarations, not file layouts. Motion and Newton terms declare their stream, reset-plus-every-physics-tick cadence and ordered field names, dtypes and per-environment row shapes. When the application selects a Newton checkpoint term, the backend supplies the live solver and complete field set; the application does not choose individual checkpoint fields.
+
+The factory only builds configuration; the writer reserves output when recording starts. Normal environment resets and close export the current take by default. Calling `recorder_manager.reset()` directly is an explicit discard; call `export_episodes()` first to retain it. After export, the consuming application can require a compatible take:
+
+```python
+with RigidMotionPlayback(
+    output,
+    expected_application_metadata={"controller": "position-v1"},
+    expected_terms={"record_state": state_descriptor},
+    expected_action_names=("target_position",),
+) as playback:
+    playback.seek(step=0)
+```
+
+Playback checks these requirements after opening the take but before applying overlays, calling `configure_scene` or populating the backend. Each requested top-level metadata value and each requested descriptor must match exactly; extra recorded entries are allowed. Requiring `None` does not match a missing term. Action labels must match in order and width, using native LeRobot labels or HDF5 header `application.lerobot.names.action`. Ordinary visual playback of HDF5 takes needs no descriptors. Comparing settings does not restore counters, commands, controllers, sensors or policy memory.
 
 The writer journals array blocks on disk while recording and builds the standard dataset during export. A take becomes visible only after its complete directory and session index are published. The official LeRobot exporter buffers control rows: `application.lerobot.max_control_bytes` defaults to 64 MiB and `max_control_frames` to 100,000. Exceeding either limit fails explicitly before accepting that block. Export needs additional Python/library memory; these limits bound input size, not total process RSS. Choose shorter takes when needed.
 
@@ -125,6 +167,17 @@ sample = dataset[0]
 ```
 
 Each take's optional `simulation/` folder contains the USD scene, independently indexed Parquet tracks and a versioned `manifest.json` published last. The manifest lists the recorded fields, counts, aliases and the checksum of the standard control file. The extra final physics state has no subsequent command. Use the `parquet` extra for `episode_io.lerobot.LeRobotEpisode` or pass the dataset directory to `RigidMotionPlayback` in an OVStage environment. Neither path requires HDF5. For exact action precision, use `episode.read("actions", step=physics_tick)` at a control boundary. The standard tensor readers can cast float64 vectors to float32.
+
+At export the writer records what it actually stored in `simulation/manifest.json`. Opening a take with `LeRobotEpisode` validates the native metadata, Parquet layouts, row counts and clocks without reading the simulation payload columns. `episode.inventory` exposes the finalized layout:
+
+| Inventory key | Contents |
+| --- | --- |
+| `version` | Storage inventory version (`1`), separate from the recording header version. |
+| `native` | `file`, `rows`, `features`, including the ordered `action` and `observation.state` labels. |
+| `clocks` | `control`: `fps`, `stride`, `frame`, `seconds`; `simulation`: `period_s`, `step`, `nanoseconds`. |
+| `fields[logical_name]` | `file`, `column`, `clock`, `rows`, `shape`, `dtype`. Native controls also have `names`; simulation fields have `track`. An alias copies the source entry and adds `alias_of`, rather than storing another column. |
+
+`episode.step_indices(name)` returns a read-only NumPy `int64` array in row order. Simulation fields use stored `step` values; controls use validated frame indices times the control stride. Aliases resolve to the source steps. A sparse track with steps `[0, 2, 4]` is valid storage. Newton's `PhysicsTimeline.load_take()` additionally checks the checkpoint declaration against the live backend and inventory and requires every checkpoint field to cover the same consecutive ticks from zero. Neither a valid inventory nor matching application metadata makes a sparse checkpoint resumable.
 
 Run the standalone compatibility test from the checkout with `python -m pytest --confcutdir=tools/episode_io tools/episode_io/tests/test_lerobot.py`.
 

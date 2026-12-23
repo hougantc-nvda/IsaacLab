@@ -1,4 +1,5 @@
 * Added an opt-in Newton checkpoint recorder for single-environment MuJoCo Warp, standalone VBD and proxy-coupled MuJoCo Warp and VBD simulations. It validates solver capability when the recorder is constructed and rejects Newton actuators, whose state is not checkpointed.
 * Added restoring prefetched checkpoint rows on the simulation thread. Invalid checkpoints are rejected before any live state changes.
+* The checkpoint recorder now declares the live solver, capture cadence and complete ordered field layout from the same capture routine that supplies its rows.
 * Added ``isaaclab_newton.checkpoints.VBDCheckpoint`` for standalone VBD cables, cloth and soft bodies. It saves the previous body poses and joint multipliers that VBD carries between steps, and rejects rigid contact history and tendons.
 * Added ``isaaclab_newton.checkpoints.CoupledProxyCheckpoint`` for Newton proxy-coupled scenes of MuJoCo Warp and VBD entries, such as the Franka cable, cloth and soft-body lift tasks. It saves each entry solver's carried state and the lagged proxy feedback, and reports repeatable replays when the coupled solver runs in a deterministic mode.

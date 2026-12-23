@@ -540,16 +540,18 @@ class ManagerBasedEnv:
 
         Decided on the first step, so code that wraps the action manager after construction can mark it not graphable.
         """
-        self._physics_handles_actions = _physics_can_handle_actions(self) and self.sim.backend_manager.handle_actions(
+        handles_actions = _physics_can_handle_actions(self) and self.sim.backend_manager.handle_actions(
             self.action_manager, self.scene
         )
-        self._physics_handles_decimation = self.sim.backend_manager.handles_decimation()
+        handles_decimation = self.sim.backend_manager.handles_decimation()
         # Backend-run actuators can take over decimation even when actions stay in the loop.
-        if self._physics_handles_decimation and self.recorder_manager.records_physics_steps:
+        if handles_decimation and self.recorder_manager.records_physics_steps:
             raise RuntimeError(
                 "Recorder terms that sample every physics step need the environment's decimation loop, but the"
                 " physics backend runs it (for example with Newton actuators)."
             )
+        self._physics_handles_actions = handles_actions
+        self._physics_handles_decimation = handles_decimation
 
     def step(self, action: torch.Tensor) -> tuple[VecEnvObs, dict]:
         """Execute one time-step of the environment's dynamics.

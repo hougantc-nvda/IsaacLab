@@ -292,6 +292,13 @@ Visualizer Overview
       simulation as it was. With the recorded commands and a deterministic solver mode, resuming from a frame
       reproduces the take's later frames bit for bit.
 
+      Before replacing the timeline or restoring row zero, the LeRobot loader requires exactly one Newton stream
+      descriptor under ``serialization.version == 1``. The solver, cadence, physics period and complete ordered
+      field names, row shapes and dtypes must match the live backend. Each field must agree with the storage
+      inventory and resolve, even through an alias, to the same nonempty sequence of physics ticks starting at
+      reset with no gaps. Sparse ticks such as ``[0, 2, 4]`` are valid LeRobot storage but not resumable Newton
+      checkpoints; ``[1, 2, 3]`` lacks the reset row. HDF5 loading does not require this descriptor.
+
       A frame restores physics only. Episode counters, commands, controllers, sensors and policy memory keep
       their current values, so a resumed task continues its current episode from the earlier physics state.
       Recording needs a solver that Newton checkpoints cover (see :ref:`newton-backend`): MuJoCo Warp, standalone

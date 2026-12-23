@@ -53,10 +53,26 @@ class NewtonCheckpointRecorder(RecorderTerm):
             self._scratch = None
         return self._rewind
 
+    def _checkpoint_fields(self):
+        self._scratch = self._bind().capture(out=self._scratch)
+        return {name: wp.to_torch(buf) for name, buf in self._scratch.items()}
+
+    def recording_descriptor(self) -> dict:
+        fields = self._checkpoint_fields()
+        solver = type(self._rewind.solver)
+        return {
+            "stream": "newton",
+            "solver": f"{solver.__module__}.{solver.__qualname__}",
+            "cadence": "reset_and_every_physics_tick",
+            "fields": [
+                {"name": name, "shape": list(row.shape), "dtype": str(row.dtype).removeprefix("torch.")}
+                for name, row in fields.items()
+            ],
+        }
+
     def record_post_physics_decimation_step(self):
         # RecorderManager consumes these views before the next callback.
-        self._scratch = self._bind().capture(out=self._scratch)
-        return "newton", {name: wp.to_torch(buf).unsqueeze(0) for name, buf in self._scratch.items()}
+        return "newton", {name: row.unsqueeze(0) for name, row in self._checkpoint_fields().items()}
 
     def restore(self, episode, tick: int) -> dict[str, torch.Tensor]:
         """Restore one HDF5 episode row in place without advancing simulation.

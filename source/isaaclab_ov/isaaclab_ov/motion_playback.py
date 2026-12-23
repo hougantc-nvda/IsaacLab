@@ -149,6 +149,22 @@ def _add_product(usd, scope, cfg):
     return str(product.GetPath()), str(color.GetPath()), str(camera_path)
 
 
+def _validate_action_names(demo, parquet: bool, application, expected_action_names: tuple[str, ...]) -> None:
+    if parquet:
+        names = demo.inventory["native"]["features"]["action"]["names"]
+    else:
+        try:
+            names = application["lerobot"]["names"]["action"]
+        except (KeyError, TypeError):
+            names = None
+    if (
+        names != list(expected_action_names)
+        or "actions" not in demo
+        or demo["actions"].shape[1:] != (len(expected_action_names),)
+    ):
+        raise ValueError("Incompatible recorded action names or width")
+
+
 class RigidMotionPlayback(AbstractContextManager):
     """Open a recording, advance its scene, and render selected cameras at the current recorded step.
 
@@ -186,6 +202,12 @@ class RigidMotionPlayback(AbstractContextManager):
     A physics adapter can read the selected row of the read-only ``episode`` while this context
     is open. Use ``frame_index`` for physics samples and ``control_step`` for completed control steps.
     The latter rejects intermediate ticks. Seeking alone only updates the visual scene.
+
+    Before configuring the scene, playback checks each requested top-level ``expected_application_metadata``
+    entry and each ``expected_terms`` descriptor for exact equality; extra recorded entries are allowed.
+    A required term with descriptor None must be present with a null descriptor. ``expected_action_names``
+    checks the ordered native LeRobot action labels, or the application's ``lerobot.names.action`` labels
+    for HDF5. Legacy recordings need no descriptors for ordinary visual playback.
     """
 
     def __init__(
@@ -196,6 +218,9 @@ class RigidMotionPlayback(AbstractContextManager):
         cameras: Mapping[str, PlaybackCamera] | None = None,
         camera_layer: Sdf.Layer | str | Path | None = None,
         configure_scene: Callable[[Usd.Stage], None] | None = None,
+        expected_application_metadata: Mapping[str, object] | None = None,
+        expected_terms: Mapping[str, dict | None] | None = None,
+        expected_action_names: tuple[str, ...] | None = None,
         render_device: str = "cuda:0",
     ):
         if cameras:
@@ -261,6 +286,24 @@ class RigidMotionPlayback(AbstractContextManager):
                     or meta["controlDecimation"] != header["timing"]["physics_steps_per_action"]
                 ):
                     raise ValueError("Recording header and base scene disagree on body order or timing")
+            metadata = header or {}
+            terms = {}
+            if "serialization" in metadata:
+                serialization = metadata["serialization"]
+                if not isinstance(serialization, dict) or serialization.get("version") != 1:
+                    raise ValueError("Unsupported recording serialization version")
+                terms = serialization.get("terms")
+                if not isinstance(terms, dict):
+                    raise ValueError("Recording serialization is missing its term table")
+            application = metadata.get("application", {})
+            for name, value in (expected_application_metadata or {}).items():
+                if not isinstance(application, dict) or name not in application or application[name] != value:
+                    raise ValueError(f"Incompatible recording application metadata: {name}")
+            for name, descriptor in (expected_terms or {}).items():
+                if name not in terms or terms[name] != descriptor:
+                    raise ValueError(f"Missing or incompatible recording term: {name}")
+            if expected_action_names is not None:
+                _validate_action_names(demo, parquet, application, expected_action_names)
             self.header = header
             self.episode = demo
             self._parquet = parquet

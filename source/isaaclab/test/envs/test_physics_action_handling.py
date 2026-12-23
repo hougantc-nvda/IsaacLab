@@ -8,10 +8,13 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import torch
 
 from isaaclab.envs.manager_based_env import ManagerBasedEnv, _physics_can_handle_actions
+from isaaclab.envs.manager_based_rl_env import ManagerBasedRLEnv
 
 pytestmark = pytest.mark.unit
 
@@ -50,17 +53,31 @@ def test_physics_handles_actions_only_when_nothing_runs_between_physics_steps(en
     assert _physics_can_handle_actions(env) is handled
 
 
-@pytest.mark.parametrize("records_physics_steps", [False, True])
-def test_backend_decimation_rejects_per_physics_step_recorders(records_physics_steps):
+def test_backend_decimation_without_backend_actions():
     """Backend-run actuators may own decimation even when actions stay in the environment loop."""
-    env = _env(records_physics_steps=records_physics_steps)
+    env = _env()
     env.sim = SimpleNamespace(
         backend_manager=SimpleNamespace(handle_actions=lambda *_: False, handles_decimation=lambda: True)
     )
     env.action_manager = None
-    if records_physics_steps:
+    ManagerBasedEnv._handle_physics_actions(env)
+    assert env._physics_handles_decimation and not env._physics_handles_actions
+
+
+@pytest.mark.parametrize("env_cls", [ManagerBasedEnv, ManagerBasedRLEnv])
+def test_backend_decimation_rejects_per_physics_step_recorders_on_retry(env_cls):
+    env = _env(records_physics_steps=True)
+    env.sim = SimpleNamespace(backend_manager=SimpleNamespace(handles_decimation=lambda: True), step=Mock())
+    env.action_manager = Mock()
+    env.device = "cpu"
+    env.extras = {}
+    env._physics_handles_actions = None
+    env._physics_handles_decimation = False
+    env._handle_physics_actions = env_cls._handle_physics_actions.__get__(env)
+
+    for _ in range(2):
         with pytest.raises(RuntimeError, match="every physics step"):
-            ManagerBasedEnv._handle_physics_actions(env)
-    else:
-        ManagerBasedEnv._handle_physics_actions(env)
-        assert env._physics_handles_decimation and not env._physics_handles_actions
+            env_cls.step(env, torch.zeros(1, 1))
+        assert env._physics_handles_actions is None
+        assert env._physics_handles_decimation is False
+        env.sim.step.assert_not_called()

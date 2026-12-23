@@ -2137,7 +2137,7 @@ class NewtonGLVisualizer(NewtonVisualizerBase):
                     self.timeline.seek(self._timeline_seek)
                 if self._take_request is not None or self._timeline_seek is not None:
                     self._rtx_arrows_pending = True  # the held OVRTX view renders the restored frame once
-                self._timeline_error = ""
+                    self._timeline_error = ""
             except (ValueError, LookupError, OSError, ImportError, NotImplementedError) as exc:
                 self._timeline_error = str(exc)  # an unusable frame or take must not close the window
             self._timeline_seek = self._take_request = None

@@ -61,6 +61,16 @@ class RigidMotionRecorder(RecorderTerm):
             raise ValueError("Rigid motion recording currently supports one environment.")
         self.paths = None
 
+    def recording_descriptor(self) -> dict:
+        return {
+            "stream": "motion",
+            "cadence": "reset_and_every_physics_tick",
+            "fields": [
+                {"name": "poses", "shape": [len(self.provider.backend.transform_paths), 7], "dtype": "float32"},
+                {"name": "seconds", "shape": [], "dtype": "float64"},
+            ],
+        }
+
     def record_post_reset(self, env_ids):
         self.provider = self._env.sim.get_scene_data_provider()
         paths = tuple(self.provider.backend.transform_paths)
@@ -104,6 +114,13 @@ class RigidMotionRecorder(RecorderTerm):
                         self._env.recorder_manager.cfg.dataset_file_handler_class_type, StreamingDatasetWriter
                     ),
                     "compression": self._env.recorder_manager.cfg.dataset_compression,
+                },
+                "serialization": {
+                    "version": 1,
+                    "terms": {
+                        name: self._env.recorder_manager.get_term(name).recording_descriptor()
+                        for name in self._env.recorder_manager.active_terms
+                    },
                 },
                 "application": self.cfg.application_metadata,
             }

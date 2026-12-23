@@ -6,6 +6,7 @@
 """Exercise a scaled, animated hierarchy through the standalone motion player's CLI."""
 
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -62,16 +63,96 @@ def test_play_scaled_nested_bodies_without_physics(tmp_path):
     assert not frame_log.exists()
 
 
+def test_post_reset_header_describes_selected_terms(tmp_path, monkeypatch):
+    """The first reset publishes application semantics alongside the live motion layout."""
+    from isaaclab_ov import motion_recording
+
+    from isaaclab.managers.recorder_manager import RecorderTerm, RecorderTermCfg
+    from isaaclab.utils import configclass
+
+    class TargetRecorder(RecorderTerm):
+        def recording_descriptor(self):
+            return {"stream": "target", "frame": "tool"}
+
+    @configclass
+    class ApplicationCfg(motion_recording.MotionRecordingCfg):
+        record_target = RecorderTermCfg(class_type=TargetRecorder)
+        record_unused = RecorderTermCfg(class_type=TargetRecorder)
+
+    selected = ("record_motion", "record_target", "record_actions")
+    cfg = motion_recording.motion_recording_cfg(
+        tmp_path, cfg_type=ApplicationCfg, enabled_terms=selected, application_metadata={"controller": "arm"}
+    )
+    paths = ("/World/Arm", "/World/Tool")
+    provider = SimpleNamespace(backend=SimpleNamespace(transform_paths=paths))
+    env = SimpleNamespace(
+        sim=SimpleNamespace(
+            get_scene_data_provider=lambda: provider, backend_manager=SimpleNamespace(get_simulation_time=lambda: 0.0)
+        ),
+        scene=SimpleNamespace(stage=Usd.Stage.CreateInMemory()),
+        num_envs=1,
+        physics_dt=0.01,
+        cfg=SimpleNamespace(decimation=2),
+    )
+    terms = {name: term.class_type(term, env) for name, term in vars(cfg).items() if isinstance(term, RecorderTermCfg)}
+    headers = []
+    env.recorder_manager = SimpleNamespace(
+        cfg=cfg, active_terms=list(terms), get_term=terms.__getitem__, set_recording_metadata=headers.append
+    )
+    motion = terms["record_motion"]
+    monkeypatch.setattr(motion_recording, "_save_scene", lambda *args: None)
+    monkeypatch.setattr(motion, "_sample", lambda: (None, None))
+    motion.record_post_reset([0])
+
+    (header,) = headers
+    assert header["application"] == {"controller": "arm"}
+    assert header["poses"]["body_paths"] == paths
+    assert set(header["configuration"]["terms"]) == set(selected)
+    assert header["serialization"] == {
+        "version": 1,
+        "terms": {
+            "record_motion": {
+                "stream": "motion",
+                "cadence": "reset_and_every_physics_tick",
+                "fields": [
+                    {"name": "poses", "shape": [2, 7], "dtype": "float32"},
+                    {"name": "seconds", "shape": [], "dtype": "float64"},
+                ],
+            },
+            "record_target": {"stream": "target", "frame": "tool"},
+            "record_actions": None,
+        },
+    }
+
+
 def test_explicit_motion_term_selection(tmp_path):
     """Omitting a term disables capture. Misspelled terms must not silently change the recording."""
-    from isaaclab_ov.motion_recording import motion_recording_cfg
+    from isaaclab_ov.motion_recording import MotionRecordingCfg, motion_recording_cfg
+
+    from isaaclab.managers.recorder_manager import RecorderTerm, RecorderTermCfg
+    from isaaclab.utils import configclass
+
+    class MarkerRecorder(RecorderTerm):
+        def record_post_step(self):
+            return "marker", self._env.episode_length_buf
+
+    @configclass
+    class ApplicationRecordingCfg(MotionRecordingCfg):
+        record_marker = RecorderTermCfg(class_type=MarkerRecorder)
 
     output = tmp_path / "recording"
     with pytest.raises(ValueError, match="Unknown recording terms"):
         motion_recording_cfg(output, enabled_terms=("record_motion", "recod_actions"))
     with pytest.raises(ValueError, match="requires record_motion"):
         motion_recording_cfg(output, enabled_terms=("record_actions",))
-    cfg = motion_recording_cfg(output, enabled_terms=("record_motion",))
+    cfg = motion_recording_cfg(
+        output,
+        cfg_type=ApplicationRecordingCfg,
+        enabled_terms=("record_motion", "record_marker"),
+        application_metadata={"controller": "arm"},
+    )
+    assert isinstance(cfg, ApplicationRecordingCfg) and cfg.record_marker.class_type is MarkerRecorder
+    assert cfg.record_motion.application_metadata == {"controller": "arm"}
     assert cfg.record_actions is None and cfg.record_motion is not None
     assert not output.exists()  # Config construction must not reserve output or start recording.
     writer = cfg.dataset_file_handler_class_type()
@@ -281,10 +362,9 @@ def test_render_camera_subsets_at_app_selected_steps(tmp_path):
     assert not overlay.GetPrimAtPath("/MotionPreview")
 
 
-def test_scrub_then_load_selected_checkpoint(tmp_path, monkeypatch):
-    """Visual seeks work independently. Moving again invalidates an old read, even if already complete."""
+@pytest.fixture
+def cube_take(tmp_path):
     pytest.importorskip("ovstage")
-    from isaaclab_ov.motion_playback import RigidMotionPlayback
 
     stage = Usd.Stage.CreateNew(str(tmp_path / "scene.usdc"))
     UsdGeom.Cube.Define(stage, "/Cube")
@@ -301,7 +381,67 @@ def test_scrub_then_load_selected_checkpoint(tmp_path, monkeypatch):
         ep = f.create_group("data/demo_0")
         ep["motion/poses"] = poses
         ep["motion/seconds"] = np.arange(5) * 0.01
-        ep["actions"] = np.zeros((2, 1))
+        ep["actions"] = np.zeros((2, 2))
+    return poses
+
+
+def test_playback_application_requirements(tmp_path, cube_take):
+    """Consumers may require a subset of recorded entries, but field and action order matter."""
+    from isaaclab_ov.motion_playback import RigidMotionPlayback
+
+    descriptor = {"fields": ["position", "velocity"]}
+    header = {
+        "format": "isaaclab.rigid_motion",
+        "version": 1,
+        "poses": {"body_paths": ["/Cube"]},
+        "timing": {"physics_steps_per_action": 2, "physics_dt_s": 0.01},
+        "application": {"controller": "arm", "lerobot": {"names": {"action": ["lift", "tilt"]}}},
+        "serialization": {"version": 1, "terms": {"record_motion": descriptor, "record_marker": None, "extra": None}},
+    }
+
+    def write_header():
+        with h5py.File(tmp_path / "episodes.hdf5", "r+") as dataset:
+            dataset["data"].attrs["env_args"] = json.dumps({"recording": header})
+
+    write_header()
+    configured = []
+    with RigidMotionPlayback(
+        tmp_path,
+        expected_application_metadata={"controller": "arm"},
+        expected_terms={"record_motion": descriptor, "record_marker": None},
+        expected_action_names=("lift", "tilt"),
+        configure_scene=configured.append,
+    ) as player:
+        assert player.step()
+    assert len(configured) == 1
+
+    def reject(message, **requirements):
+        with pytest.raises(ValueError, match=message):
+            RigidMotionPlayback(tmp_path, configure_scene=lambda _: pytest.fail("scene configured"), **requirements)
+
+    reject("application metadata: controller", expected_application_metadata={"controller": "gripper"})
+    reject("application metadata: task", expected_application_metadata={"task": None})
+    reject("recording term: record_motion", expected_terms={"record_motion": {"fields": ["velocity", "position"]}})
+    reject("recording term: missing", expected_terms={"missing": None})
+    reject("action names or width", expected_action_names=("tilt", "lift"))
+    header["application"]["lerobot"]["names"]["action"] = ["lift"]
+    write_header()
+    reject("action names or width", expected_action_names=("lift",))
+    header["serialization"]["version"] = 2
+    write_header()
+    reject("Unsupported recording serialization version")
+    header["serialization"] = {"version": 1}
+    write_header()
+    reject("missing its term table")
+
+
+def test_scrub_then_load_selected_checkpoint(tmp_path, monkeypatch, cube_take):
+    """Visual seeks work independently. Moving again invalidates an old read, even if already complete."""
+    from isaaclab_ov.motion_playback import RigidMotionPlayback
+
+    poses = cube_take
+    with h5py.File(tmp_path / "episodes.hdf5", "r+") as f:
+        ep = f["data/demo_0"]
         ep["newton/body_q"] = ep["motion/poses"]
         ep["newton/joint_q"] = np.arange(5)[:, None]
         old = f.create_group("data/demo_1")

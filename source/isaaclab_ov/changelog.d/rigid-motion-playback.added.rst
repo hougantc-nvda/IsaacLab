@@ -3,3 +3,5 @@
 * Added playback cameras with independent output rates or selected steps, configurable resolution and rendering device, a focal length for eye-and-target cameras, the scene's up axis, RTX Minimal at startup and render-mode switches while paused.
 * Added playback-only USD camera layers and private session edits for new viewpoints, cameras mounted on moving recorded links, lighting and backgrounds, including camera and light changes between renders of the same step.
 * Added optional LeRobot v3 recording sessions and playback with a USD scene and indexed simulation tracks in Parquet. Each take is published atomically, and an interrupted take keeps its journal for explicit recovery.
+* Motion recording stores active terms' descriptors at first reset. Playback can check application metadata, term descriptors and ordered action labels before configuring the scene, without requiring Newton.
+* Finalized LeRobot takes expose a validated storage inventory and per-field physics steps, including aliases and sparse simulation tracks.

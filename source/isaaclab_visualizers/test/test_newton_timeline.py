@@ -5,11 +5,12 @@
 
 """Checks of the physics frames the Newton window records, scrubs and resumes from, on real falling scenes."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import h5py
+import numpy as np
 import pytest
 
 pytest.importorskip("newton")
@@ -116,28 +117,35 @@ def test_scrubbing_restores_a_frame_and_resuming_replaces_the_later_ones(device)
 
 @pytest.mark.integration
 @on_cuda
-def test_unrecorded_live_physics_stays_reachable_beyond_the_frame_limit(device, monkeypatch):
-    """Recording drops the oldest frame at the limit; scrubbing while not recording keeps the live state."""
-    monkeypatch.setattr(PhysicsTimeline, "MAX_FRAMES", 3)
+@pytest.mark.parametrize("capacity", [2, 3])
+def test_unrecorded_live_physics_stays_reachable_at_the_frame_limit(device, monkeypatch, capacity):
+    """Repeated off-frame seeks keep the selected checkpoint and the live tail within the device limit."""
+    monkeypatch.setattr(PhysicsTimeline, "MAX_FRAMES", capacity)
     with _falling_cube(device, MJWarpSolverCfg()) as (_sim, timeline, step, pose):
         timeline.recording = True
         poses = step(5)
-        assert len(timeline) == 3  # the frames of steps 2, 3 and 4
+        assert len(timeline) == capacity
 
         timeline.recording = False
-        live = step(2)[-1]
-        assert len(timeline) == 3 and not timeline.on_frame
+        selected = poses[1 - capacity]
+        for index in (1, 0, 0):  # evict before the selection first, then spare the oldest frame
+            live = step(2)[-1]
+            assert not timeline.on_frame
+            timeline.seek(index)
+            assert (len(timeline), timeline.cursor) == (capacity, 0)
+            assert pose().tobytes() == selected.tobytes()
+            timeline.seek(len(timeline) - 1)
+            assert pose().tobytes() == live.tobytes()
 
-        timeline.seek(1)  # the live state is recorded first, as a fourth frame
-        assert pose().tobytes() == poses[3].tobytes()
-        assert (len(timeline), timeline.cursor) == (4, 1)
-        timeline.seek(3)
+        live = step()[-1]
+        timeline.seek(len(timeline))  # select the not-yet-recorded live tail directly
+        assert (len(timeline), timeline.cursor) == (capacity, capacity - 1)
         assert pose().tobytes() == live.tobytes()
 
 
 @pytest.mark.integration
 @on_cuda
-def test_a_recorded_take_scrubs_and_resumes_to_its_last_frame(device, tmp_path):
+def test_a_recorded_take_scrubs_and_resumes_to_its_last_frame(device, tmp_path, monkeypatch):
     """A take written by the checkpoint recorder loads from its file, restores any row and replays to its end."""
     with _falling_cube(device, MJWarpSolverCfg()) as (sim, timeline, step, pose):
         env = SimpleNamespace(
@@ -175,6 +183,94 @@ def test_a_recorded_take_scrubs_and_resumes_to_its_last_frame(device, tmp_path):
         with pytest.raises(ValueError, match="model or runtime"):
             timeline.load_take(tmp_path / "other.hdf5")
         assert len(timeline) == 13 and pose().tobytes() == live.tobytes()
+
+        # Branch from a file row: both retained file rows are independent of the two device slots.
+        monkeypatch.setattr(PhysicsTimeline, "MAX_FRAMES", 2)
+        timeline.seek(1)
+        timeline.recording = True
+        step(2)
+        timeline.recording = False
+        live = step()[-1]
+        for row in (0, 1):
+            timeline.seek(row)
+            assert len(timeline) == 4 and pose().tobytes() == poses[row].tobytes()
+        timeline.seek(3)
+        assert pose().tobytes() == live.tobytes()
+
+
+@pytest.mark.integration
+@on_cuda
+def test_lerobot_checkpoint_resumes_uninterrupted_physics(device, tmp_path):
+    """Seek a stored free-fall checkpoint and reproduce every subsequent tick, including contact."""
+    pytest.importorskip("lerobot.datasets.lerobot_dataset")
+    from episode_io import NumpyAdapter, Recorder
+    from episode_io.lerobot import LeRobotWriter
+
+    with _falling_cube(device, MJWarpSolverCfg()) as (sim, timeline, step, pose):
+        env = SimpleNamespace(num_envs=1, device=device, sim=sim)
+        term = NewtonCheckpointRecorder(RecorderTermCfg(class_type=NewtonCheckpointRecorder), env)
+        dt = sim.get_physics_dt()
+        header = {
+            "timing": {"physics_dt_s": dt},
+            "serialization": {"version": 1, "terms": {"newton": term.recording_descriptor()}},
+        }
+
+        def copy_row(sample):
+            stream, fields = sample
+            assert stream == "newton"
+            return {name: field[0].cpu().numpy().copy() for name, field in fields.items()}
+
+        def checkpoint():
+            return copy_row(term.record_post_physics_decimation_step())
+
+        rows = [copy_row(term.record_post_reset([0]))]
+        poses = [pose()] + step(30, after_step=lambda: rows.append(checkpoint()))
+        assert poses[-1][0, 2] == pytest.approx(0.05, abs=0.01)
+
+        def write_take(root, ticks):
+            adapter = NumpyAdapter(episode_id="0", task="fall", policy_fields=("actions",))
+            writer = LeRobotWriter(
+                root,
+                fps=100,
+                stride=1,
+                task="fall",
+                robot_type="cube",
+                names={"action": ["idle"], "observation.state": ["height"]},
+            )
+            with closing(writer):
+                capture = Recorder(adapter, writer.write, dt)
+                fields = {f"newton/{name}": np.stack([rows[i][name] for i in ticks]) for name in rows[0]}
+                indices = dict.fromkeys(fields, ticks)
+                controls = list(range(ticks[-1]))
+                fields["actions"] = np.zeros((len(controls), 1), dtype=np.float32)
+                fields["observation.state"] = np.array([[poses[i][0, 2]] for i in controls], dtype=np.float32)
+                indices.update({"actions": controls, "observation.state": controls})
+                capture.write(fields, indices)
+                writer.finish(header, capture.manifest())
+
+        def assert_tick(i):
+            assert pose().tobytes() == poses[i].tobytes()
+            actual = checkpoint()
+            assert actual.keys() == rows[i].keys()
+            for name, expected in rows[i].items():
+                assert actual[name].tobytes() == expected.tobytes(), (i, name)
+
+        write_take(tmp_path / "dense", list(range(len(rows))))
+        write_take(tmp_path / "sparse", [0, 2, 4])
+        timeline.load_take(tmp_path / "dense", episode="demo_0")
+        assert (timeline.cursor, len(timeline)) == (0, len(rows))
+        assert_tick(0)
+
+        timeline.seek(8)
+        with pytest.raises(ValueError):
+            timeline.load_take(tmp_path / "sparse", episode="demo_0")
+        assert (timeline.cursor, len(timeline)) == (8, len(rows))
+        assert_tick(8)
+        timeline.seek(12)
+        assert_tick(12)
+        for i in range(13, len(rows)):
+            step()
+            assert_tick(i)
 
 
 @contextmanager
@@ -332,3 +428,38 @@ def test_window_controls_leave_restoring_and_loading_to_the_next_display_step():
     assert visualizer._take_request == "/takes/session"
     visualizer.timeline.seek.assert_not_called()
     visualizer.timeline.load_take.assert_not_called()
+
+
+def test_failed_load_warning_survives_until_draw_and_clears_on_successful_load(monkeypatch):
+    """An ordinary update between a failed load and the next window draw must not hide its warning."""
+    visualizer = NewtonGLVisualizer(VisualizerCfg(backend=NewtonGLBackendCfg()))
+    visualizer._is_initialized = True
+    visualizer._runtime_headless = False
+    visualizer._viewer = SimpleNamespace()
+    visualizer.timeline = MagicMock(unsupported="", recording=False)
+    visualizer.timeline.load_take.side_effect = [ValueError("Incompatible take"), None]
+    imgui = Mock()
+    imgui.button.return_value = imgui.is_item_hovered.return_value = False
+    imgui.input_text_with_hint.return_value = (False, "")
+    draw = Mock(side_effect=lambda: visualizer._draw_timeline_controls(imgui))
+    monkeypatch.setattr(visualizer, "_render_frame", draw)
+    warning = Mock()
+    monkeypatch.setattr("isaaclab_visualizers.newton.newton_visualizer.hud_warning", warning)
+
+    visualizer._last_present_time = float("inf")  # no draw due on the failed load's step
+    visualizer._take_request = "bad-take"
+    visualizer.step(0.01)
+    draw.assert_not_called()
+
+    visualizer._last_present_time = float("-inf")
+    visualizer.step(0.01)
+    visualizer.timeline.update.assert_called_once_with()
+    draw.assert_called_once_with()
+    warning.assert_called_once_with(imgui, "Incompatible take")
+
+    visualizer._take_request = "good-take"
+    visualizer._last_present_time = float("-inf")
+    visualizer.step(0.01)
+    visualizer.timeline.load_take.assert_called_with("good-take")
+    assert draw.call_count == 2
+    warning.assert_called_once()  # the recovery draw no longer shows the warning

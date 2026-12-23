@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -35,6 +36,67 @@ def _numpy(column, shape):
     if pa.types.is_fixed_size_list(array.type):
         array = array.values
     return array.to_numpy(zero_copy_only=False).reshape(len(column), *shape)
+
+
+def _check_column(schema, name, layout, *, native=False):
+    shape = layout["shape"]
+    if not isinstance(shape, list) or any(type(n) is not int or n <= 0 for n in shape):
+        raise ValueError(f"Invalid shape for {name}")
+    physical = schema.field(name).type
+    if pa.types.is_fixed_size_list(physical):
+        if not shape or physical.list_size != math.prod(shape):
+            raise ValueError(f"Wrong column width for {name}")
+        physical = physical.value_type
+    elif shape and not (native and shape == [1]):
+        raise ValueError(f"Expected an array column for {name}")
+    if str(np.dtype(physical.to_pandas_dtype())) != layout["dtype"]:
+        raise ValueError(f"Wrong column dtype for {name}")
+
+
+def _inventory(meta, info, schema, rows):
+    features = info["features"]
+    if len(schema.names) != len(features) or set(schema.names) != set(features):
+        raise ValueError("Native features disagree with the control shard")
+    for name, layout in features.items():
+        _check_column(schema, name, layout, native=True)
+    fields = {}
+    for key, name in _CONTROL.items():
+        layout = features[name]
+        labels = layout["names"]
+        if (
+            not isinstance(labels, list)
+            or not all(isinstance(label, str) for label in labels)
+            or layout["shape"] != [len(labels)]
+        ):
+            raise ValueError(f"Invalid ordered feature names for {name}")
+        fields[key] = {**layout, "file": meta["data"], "column": name, "clock": "control", "rows": rows}
+    for lane, spec in meta["tracks"].items():
+        for name, layout in spec["fields"].items():
+            if name in fields or name.split("/")[0] != lane:
+                raise ValueError(f"Invalid simulation field {name} in {lane}")
+            fields[name] = {
+                **layout,
+                "file": "simulation/" + spec["file"],
+                "column": name,
+                "clock": "simulation",
+                "track": lane,
+                "rows": spec["rows"],
+            }
+    for name, source in meta["aliases"].items():
+        if name in fields or source not in fields or source in meta["aliases"]:
+            raise ValueError(f"Invalid alias {name} -> {source}")
+        fields[name] = {**fields[source], "alias_of": source}
+    if {key: field["rows"] for key, field in fields.items()} != meta["streams"]["counts"]:
+        raise ValueError("Recording field counts disagree with the manifest")
+    return {
+        "version": 1,
+        "native": {"file": meta["data"], "rows": rows, "features": features},
+        "clocks": {
+            "control": {"fps": info["fps"], "stride": meta["stride"], "frame": "frame_index", "seconds": "timestamp"},
+            "simulation": {"period_s": meta["streams"]["period_s"], "step": "step", "nanoseconds": "timestamp_ns"},
+        },
+        "fields": fields,
+    }
 
 
 class LeRobotWriter:
@@ -161,7 +223,7 @@ class LeRobotWriter:
                 raise ValueError("Simulation fields may not replace index columns")
             columns = {"step": clock[:, 0], "timestamp_ns": clock[:, 1]}
             columns.update({key: _column(rows) for key, rows in fields.items()})
-            table = pa.table(columns)
+            table = pa.table(columns).replace_schema_metadata({b"episode_io.fields": json.dumps(spec).encode()})
             if lane not in self._writers:
                 filename = self.filenames.get(lane, lane + ".parquet")
                 if (
@@ -218,6 +280,11 @@ class LeRobotWriter:
             "data": str(path.relative_to(training)),
             "data_sha256": _file_digest(path),
         }
+        info = json.loads((training / "meta/info.json").read_text())
+        data["inventory"] = _inventory(data, info, controls.schema, len(controls))
+        for name in _CONTROL.values():
+            if info["features"][name]["names"] != list(self.names[name]):
+                raise ValueError(f"LeRobot serialization changed the ordered names for {name}")
         for child in ("data", "meta"):
             (training / child).rename(self.root / child)
         training.rmdir()
@@ -231,11 +298,40 @@ class _Track:
 
     def __init__(self, path, spec, period_s):
         self.file = pq.ParquetFile(path)
-        sizes = [self.file.metadata.row_group(i).num_rows for i in range(self.file.num_row_groups)]
-        self.offsets = np.cumsum([0, *sizes])
-        if self.offsets[-1] != spec["rows"]:
+        try:
+            sizes = [self.file.metadata.row_group(i).num_rows for i in range(self.file.num_row_groups)]
+            self.offsets = np.cumsum([0, *sizes])
+            if self.offsets[-1] != spec["rows"]:
+                raise ValueError(f"Truncated simulation track {path}")
+            schema = self.file.schema_arrow
+            fields = spec["fields"]
+            if (
+                schema.names != ["step", "timestamp_ns", *fields]
+                or json.loads((schema.metadata or {}).get(b"episode_io.fields", b"null")) != fields
+            ):
+                raise ValueError(f"Simulation column layout disagrees with {path}")
+            for name, layout in fields.items():
+                _check_column(schema, name, layout)
+            for name in ("step", "timestamp_ns"):
+                if schema.field(name).type != pa.int64():
+                    raise ValueError(f"Invalid clock column {name} in {path}")
+            clock = self.file.read(columns=["step", "timestamp_ns"])
+            steps = clock["step"].to_numpy()
+            if (
+                clock["step"].null_count
+                or clock["timestamp_ns"].null_count
+                or np.any(steps < 0)
+                or np.any(steps[1:] <= steps[:-1])
+                or not np.array_equal(
+                    clock["timestamp_ns"].to_numpy(), np.rint(steps * period_s * 1e9).astype(np.int64)
+                )
+            ):
+                raise ValueError(f"Invalid simulation clock in {path}")
+            self.steps = steps
+            self.steps.flags.writeable = False
+        except BaseException:
             self.file.close()
-            raise ValueError(f"Truncated simulation track {path}")
+            raise
         self.spec = spec
         self.period_s = period_s
         self._cache = None
@@ -312,7 +408,7 @@ class LeRobotEpisode:
         meta = json.loads((directory / "manifest.json").read_text())
         if (meta["format"], meta["version"]) != ("episode_io.simulation", 1):
             raise ValueError("Unsupported simulation manifest")
-        self.header = meta["recording"]
+        self.header = meta.get("recording", {})
         self.manifest = meta["streams"]
         self.stride = meta["stride"]
         self.toc = meta["tracks"]
@@ -323,7 +419,13 @@ class LeRobotEpisode:
             raise ValueError("Expected a single LeRobot v3.0 episode")
         if not np.isclose(info["fps"] * self.stride * self.manifest["period_s"], 1, rtol=0, atol=1e-10):
             raise ValueError("LeRobot and simulation clocks disagree")
-        if self.manifest["version"] != 1 or self.stride < 1:
+        if (
+            self.manifest["version"] != 1
+            or type(self.stride) is not int
+            or self.stride < 1
+            or info["fps"] <= 0
+            or self.manifest["period_s"] <= 0
+        ):
             raise ValueError("Unsupported timeline")
         path = (self.root / meta["data"]).resolve()
         if not path.is_relative_to((self.root / "data").resolve()):
@@ -331,26 +433,38 @@ class LeRobotEpisode:
         if _file_digest(path) != meta["data_sha256"]:
             raise ValueError("LeRobot control file differs from the recorded episode")
         table = pq.read_table(path)
+        if table.schema.field("frame_index").type != pa.int64() or not pa.types.is_floating(
+            table.schema.field("timestamp").type
+        ):
+            raise ValueError("Invalid LeRobot clock column types")
         if len(table) != info["total_frames"] or not np.array_equal(
             table["frame_index"].to_numpy(), np.arange(len(table))
         ):
             raise ValueError("Invalid LeRobot frame order")
+        stamps = table["timestamp"].to_numpy()
+        if not np.array_equal(stamps, (np.arange(len(table)) / info["fps"]).astype(stamps.dtype)):
+            raise ValueError("Invalid LeRobot frame timestamps")
+        self.inventory = _inventory(meta, info, table.schema, len(table))
+        if self.inventory != meta.get("inventory"):
+            raise ValueError("Storage inventory disagrees with the recording")
         for key, name in _CONTROL.items():
             dtype = table[name].type
             width = dtype.list_size if pa.types.is_fixed_size_list(dtype) else 1
             self._fields[key] = _numpy(table[name], (width,))
+        self._control_steps = np.arange(len(table), dtype=np.int64) * self.stride
+        self._control_steps.flags.writeable = False
         try:
+            files = set()
             for spec in self.toc.values():
-                if Path(spec["file"]).name != spec["file"]:
+                if Path(spec["file"]).name != spec["file"] or spec["file"] in files:
                     raise ValueError("Invalid track path")
+                files.add(spec["file"])
                 track = _Track(directory / spec["file"], spec, self.manifest["period_s"])
                 self._tracks.append(track)
                 for name in spec["fields"]:
                     self._fields[name] = _Field(track, name)
             for name, source in meta["aliases"].items():
                 self._fields[name] = self._fields[source]
-            if {name: len(v) for name, v in self._fields.items()} != self.manifest["counts"]:
-                raise ValueError("Recording field counts disagree with the manifest")
         except BaseException:
             self.close()
             raise
@@ -366,6 +480,11 @@ class LeRobotEpisode:
         prefix = name + "/"
         return {k[len(prefix) :]: v for k, v in self._fields.items() if k.startswith(prefix)}
 
+    def step_indices(self, name):
+        """Return the actual physics steps for a logical field (including aliases), in row order."""
+        field = self._fields[name]
+        return field.track.steps if isinstance(field, _Field) else self._control_steps
+
     def row(self, name, *, step=None, timestamp_ns=None):
         """Locate an exact sample without replaying any preceding frames."""
         if (step is None) == (timestamp_ns is None):
@@ -375,28 +494,10 @@ class LeRobotEpisode:
             step = round(timestamp_ns / (period * 1e9))
             if round(step * period * 1e9) != timestamp_ns:
                 raise KeyError(timestamp_ns)
-        field = self._fields[name]
-        if name in _CONTROL:
-            if step < 0 or step % self.stride or step // self.stride >= len(field):
-                raise KeyError(step)
-            return step // self.stride
-        track = field.track
-        # Fast path for dense post-reset timelines. Sparse streams use exact search.
-        if 0 <= step < len(field):
-            group, offset = track.position(step)
-            if track.block(group)["step"][offset] == step:
-                return step
-        lo, hi = 0, len(field)
-        while lo < hi:
-            mid = (lo + hi) // 2
-            group, offset = track.position(mid)
-            tick = track.block(group)["step"][offset]
-            if tick == step:
-                return mid
-            if tick < step:
-                lo = mid + 1
-            else:
-                hi = mid
+        steps = self.step_indices(name)
+        index = int(steps.searchsorted(step))
+        if index < len(steps) and steps[index] == step:
+            return index
         raise KeyError(step)
 
     def read(self, name, **selection):
