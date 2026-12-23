@@ -61,6 +61,7 @@ from isaaclab_visualizers.newton.newton_visualization_markers import render_newt
 
 from .newton_key_event_source import NewtonKeyEventSource
 from .newton_rtx_appearance import SKY_TEXTURES, RtxAppearance
+from .newton_timeline import PhysicsTimeline
 
 logger = logging.getLogger(__name__)
 
@@ -638,6 +639,8 @@ class NewtonViewerGL(ViewerGL):
         if imgui.button("Reset Episode"):
             self._reset_requested = True
         hover_tooltip(imgui, "Reset every environment on the next step")
+        if self._owner is not None:
+            self._owner._draw_timeline_controls(imgui)
 
     def is_training_paused(self) -> bool:
         """Return whether simulation is paused by viewer controls."""
@@ -2000,6 +2003,15 @@ class NewtonGLVisualizer(NewtonVisualizerBase):
         self._visible_env_count: int | None = None
         self._num_envs = 0
         self._logged_lidar_names: list[str] = []
+        self.timeline: PhysicsTimeline | None = None
+        """Physics frames the window records and scrubs, or None unless Newton steps the physics."""
+        self._timeline_seek: int | None = None
+        """Frame the slider asked for, restored on the next step."""
+        self._take_path = ""
+        """Recorded take typed into the window."""
+        self._take_request: str | None = None
+        """Take the Load Take button asked for, opened on the next step."""
+        self._timeline_error = ""
 
     # ------------------------------------------------------------------
     # GL lifecycle
@@ -2041,6 +2053,7 @@ class NewtonGLVisualizer(NewtonVisualizerBase):
             )
 
         self._picking_enabled = self.cfg.backend.enable_picking and picking_supported and not self._runtime_headless
+        self.timeline = PhysicsTimeline(sim) if newton_backend_active else None
         self._viewer.set_model(self.backend.model)
         self._geometry_change_version = self.backend.geometry_change_version
         if self._picking_enabled:
@@ -2108,6 +2121,80 @@ class NewtonGLVisualizer(NewtonVisualizerBase):
         # exists in the scene.
         self._viewer._contacts_available = newton_backend_active or bool(scene_data_provider.get_contact_sensors())
         self._viewer._lidar_available = scene_has_lidar(sim)
+
+    def step(self, dt: float) -> None:
+        """Record or restore a physics frame, or open a take, on every step, then advance the display."""
+        if self.timeline is not None and self._is_initialized and not self._is_closed:
+            try:
+                if self._take_request is not None:
+                    self.timeline.load_take(self._take_request)
+                    # The take's first frame is now live; hold it until the user resumes, and draw it.
+                    self._viewer._paused_training = True
+                    self._viewer._paused = False
+                elif self._timeline_seek is None:
+                    self.timeline.update()
+                else:
+                    self.timeline.seek(self._timeline_seek)
+                if self._take_request is not None or self._timeline_seek is not None:
+                    self._rtx_arrows_pending = True  # the held OVRTX view renders the restored frame once
+                self._timeline_error = ""
+            except (ValueError, LookupError, OSError, ImportError, NotImplementedError) as exc:
+                self._timeline_error = str(exc)  # an unusable frame or take must not close the window
+            self._timeline_seek = self._take_request = None
+        super().step(dt)
+
+    def _draw_timeline_controls(self, imgui) -> None:
+        """Draw the Record and Load Take controls and, once frames exist, the slider that scrubs them."""
+        timeline = self.timeline
+        if timeline is None:
+            return
+        imgui.separator()
+        unsupported = timeline.unsupported
+        if unsupported:
+            imgui.begin_disabled()
+        if imgui.button("Stop Recording" if timeline.recording else "Record Physics"):
+            timeline.recording = not timeline.recording
+        if unsupported:
+            imgui.end_disabled()
+        hover_tooltip(
+            imgui, unsupported or "Keep the physics state after each step in device memory, to scrub and resume from"
+        )
+        if len(timeline):
+            imgui.same_line()
+            if imgui.button("Clear Recording"):
+                timeline.clear()
+        if not unsupported:
+            imgui.set_next_item_width(-1)
+            _changed, self._take_path = imgui.input_text_with_hint(
+                "##TakePath", "Recorded take: directory or .hdf5", self._take_path
+            )
+            if imgui.button("Load Take") and self._take_path:
+                self._take_request = self._take_path
+            hover_tooltip(
+                imgui,
+                "Replace the frames with the Newton checkpoints of a take recorded from this same scene, and hold"
+                " the simulation at its first frame",
+            )
+        if self._timeline_error:
+            hud_warning(imgui, self._timeline_error)
+        if not len(timeline):
+            return
+        last = len(timeline) - 1
+        imgui.text(f"Frame {timeline.cursor} / {last}  ({timeline.seconds(timeline.cursor):.2f} s)")
+        changed, frame = imgui.slider_int("##PhysicsFrame", timeline.cursor, 0, last)
+        if changed:
+            self._timeline_seek = frame
+            # Scrubbing holds the simulation at the frame shown, and the window must draw it.
+            self._viewer._paused_training = True
+            self._viewer._paused = False
+        hover_tooltip(
+            imgui,
+            "Drag to put an earlier physics state back. Resume Simulation continues from the frame shown and"
+            " replaces the frames after it",
+        )
+        if not timeline.on_frame:
+            imgui.text_disabled("Live physics is past the last frame")
+        hud_note(imgui, "Note: physics only. Task counters, commands and policy memory are not rewound.")
 
     def _log_lidar_hits(self, viewer: Any) -> None:
         """Log every visualized environment's lidar hits into the Newton GL scene."""
@@ -2480,7 +2567,7 @@ class NewtonGLVisualizer(NewtonVisualizerBase):
                     # Release focus while pyglet's weak event handlers still have live targets.
                     window.set_visible(False)
         finally:
-            self._viewer = self.backend = self._transform_mapping = None
+            self._viewer = self.backend = self._transform_mapping = self.timeline = None
             super().close()
 
     # ------------------------------------------------------------------
