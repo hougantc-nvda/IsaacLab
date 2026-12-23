@@ -57,6 +57,8 @@ WORKDIR ${ISAACLAB_PATH}
 # installation remains cached when only scripts or application code changes.
 COPY pyproject.toml uv.lock VERSION LICENSE LICENSE-mimic README.md ./
 COPY source/ source/
+# The test extra installs this checkout-only tool from its path.
+COPY tools/episode_io/ tools/episode_io/
 
 # Install the locked dependency graph and its resolver overrides. The curated all extra
 # excludes Isaac Sim; importers adds the standalone importers; optix adds the OptiX backend of

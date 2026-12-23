@@ -289,6 +289,7 @@ def test_ovrtx_renderer_config_enables_supported_runtime_options(
         "cuda:1": types.SimpleNamespace(is_cuda=True, ordinal=1),
     }
     monkeypatch.setattr(ovrtx_renderer_module.wp, "get_device", devices.__getitem__)
+    monkeypatch.setattr(ovrtx_renderer_module.wp, "is_cuda_available", lambda: True)
     for name, value in zip(("ISAAC_LAB_OVRTX_USE_OVSTAGE", "ISAAC_LAB_SHARE_OVSTAGE"), settings):
         if value is not None:
             monkeypatch.setenv(name, value)

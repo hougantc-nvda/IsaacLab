@@ -146,7 +146,7 @@ ARG IMAGE_EXTRAS="--extra sb3 --extra skrl --extra rl-games --extra rsl-rl --ext
 RUN --mount=type=cache,target=/root/.cache/uv \
     cd ${ISAACLAB_PATH} && \
     uv sync --frozen --inexact ${IMAGE_EXTRAS} \
-      --no-install-workspace --no-install-package imageio-ffmpeg && \
+      --no-install-workspace --no-install-package imageio-ffmpeg --no-install-package episode-io && \
     chown -R isaaclab:isaaclab ${VIRTUAL_ENV} && \
     chmod -R g+rwX ${VIRTUAL_ENV}/lib ${VIRTUAL_ENV}/bin
 

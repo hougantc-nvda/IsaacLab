@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import enum
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -17,6 +17,7 @@ from prettytable import PrettyTable
 
 from ..utils import configclass, instantiate
 from ..utils.datasets import EpisodeData, HDF5DatasetFileHandler
+from ..utils.datasets.streaming import StreamingDatasetWriter, TimedRecorder
 from .manager_base import ManagerBase, ManagerTermBase
 from .manager_term_cfg import RecorderTermCfg
 
@@ -38,6 +39,16 @@ class RecorderManagerBaseCfg:
     """Base class for configuring recorder manager terms."""
 
     dataset_file_handler_class_type: type = HDF5DatasetFileHandler
+
+    stream_recorder_factory: Callable[..., TimedRecorder] | None = None
+    """Optional factory called with ``sink``, ``period_s``, ``episode_id`` and ``task``.
+
+    Return an object implementing ``write(fields, steps, **sink_options)`` and
+    ``manifest()``. It must call ``sink(values, indices, **sink_options)`` before
+    returning. Arrays are time-major NumPy views owned by the writer until return;
+    indices have int64 columns (physics step, nanoseconds). The application supplies
+    its encoder and field semantics; core Isaac Lab imports no optional encoder SDK.
+    """
 
     dataset_export_dir_path: str = "/tmp/isaaclab/logs"
     """The directory path where the recorded datasets are exported."""
@@ -148,6 +159,11 @@ class RecorderManager(ManagerBase):
             cfg: The configuration object or dictionary (``dict[str, RecorderTermCfg]``).
             env: The environment instance.
         """
+        self._stream: StreamingDatasetWriter | None = None
+        self._stream_ticks = 0
+        # Indexed samples carry the physics step since the episode began, whatever runs the decimation loop.
+        self._step_origin = 0
+        self._sample_steps: dict[str, list[int]] = {}
         self._term_names: list[str] = []
         self._terms: dict[str, RecorderTerm] = {}
         self._dataset_file_handler = None
@@ -168,6 +184,18 @@ class RecorderManager(ManagerBase):
 
         if cfg.buffer_initial_capacity < 1:
             raise ValueError("buffer_initial_capacity must be positive.")
+        handler_type = cfg.dataset_file_handler_class_type
+        streaming = isinstance(handler_type, type) and issubclass(handler_type, StreamingDatasetWriter)
+        if streaming and (env.num_envs != 1 or cfg.dataset_export_mode != DatasetExportMode.EXPORT_ALL):
+            raise ValueError("Streaming requires one environment and EXPORT_ALL.")
+        if cfg.stream_recorder_factory is not None and not streaming:
+            raise ValueError("stream_recorder_factory requires a streaming dataset file handler.")
+        if streaming and handler_type.requires_index and cfg.stream_recorder_factory is None:
+            raise ValueError(f"{handler_type.__name__} requires a stream_recorder_factory.")
+        # A streamed block holds the reset sample and one full chunk before it moves to the writer.
+        self._field_capacity = cfg.buffer_initial_capacity
+        if streaming:
+            self._field_capacity = max(self._field_capacity, handler_type.chunk_steps + 1)
         self._fields: list[_RecorderField] = []
         self._env_ids = torch.arange(env.num_envs, device=env.device)
         # -1 denotes an episode whose success has not been set.
@@ -181,6 +209,13 @@ class RecorderManager(ManagerBase):
             self._dataset_file_handler.create(
                 os.path.join(cfg.dataset_export_dir_path, cfg.dataset_filename), env_name=env_name
             )
+
+            if isinstance(self._dataset_file_handler, StreamingDatasetWriter):
+                self._stream = self._dataset_file_handler
+                if cfg.stream_recorder_factory is not None:
+                    self._stream.configure_adapter(
+                        cfg.stream_recorder_factory, env.physics_dt, env_name or "unspecified"
+                    )
 
         if cfg.dataset_export_mode == DatasetExportMode.EXPORT_SUCCEEDED_FAILED_IN_SEPARATE_FILES:
             self._failed_episode_dataset_file_handler = cfg.dataset_file_handler_class_type()
@@ -253,9 +288,15 @@ class RecorderManager(ManagerBase):
             return {}
         if isinstance(env_ids, Sequence):
             env_ids = list(env_ids)
+        reset_stream = self._stream is not None and (env_ids is None or len(self._env_ids[env_ids]) > 0)
+        if reset_stream:
+            self._stream.discard()
+            self._sample_steps.clear()
+            self._restart_step_index()
+            self._stream_ticks = 0
         for term in self._terms.values():
             term.reset(env_ids=env_ids)
-        self._reset_buffers(env_ids)
+        self._reset_buffers(None if reset_stream else env_ids)
         return {}
 
     def get_term(self, name: str) -> RecorderTerm:
@@ -286,12 +327,14 @@ class RecorderManager(ManagerBase):
             return episode
         for field in self._fields:
             length = int(field.lengths[env_id].item())
-            if length:
+            prefix = self._stream.prefix(field.name, field.data.device) if self._stream is not None else None
+            if length or prefix is not None:
                 data = episode.data
                 keys = field.name.split("/")
                 for key in keys[:-1]:
                     data = data.setdefault(key, {})
-                data[keys[-1]] = field.data[:length, env_id].clone()
+                tail = field.data[:length, env_id]
+                data[keys[-1]] = tail.clone() if prefix is None else torch.cat((prefix, tail))
         success = int(self._success[env_id].item())
         episode.success = None if success < 0 else bool(success)
         return episode
@@ -330,9 +373,12 @@ class RecorderManager(ManagerBase):
             # Reject ambiguous leaf/subtree paths before allocating any storage.
             if any(key.startswith(f"{f.name}/") or f.name.startswith(f"{key}/") for f in self._fields):
                 raise ValueError(f"Recorder field '{key}' conflicts with an existing field path.")
-            field = _RecorderField(key, value, self._env.num_envs, self.cfg.buffer_initial_capacity)
+            field = _RecorderField(key, value, self._env.num_envs, self._field_capacity)
             self._fields.append(field)
         field.append(value, env_ids)
+        if self._stream is not None and self.cfg.stream_recorder_factory is not None:
+            step = self._env.sim.get_physics_step_count() - self._step_origin
+            self._sample_steps.setdefault(key, []).append(step)
 
     def set_success_to_episodes(self, env_ids: Sequence[int] | slice | None, success_values: torch.Tensor) -> None:
         """Set success flags for selected environments.
@@ -366,6 +412,27 @@ class RecorderManager(ManagerBase):
         for term in self._terms.values():
             key, value = term.record_post_physics_decimation_step()
             self.add_to_episodes(key, value)
+
+        if self._stream is not None:
+            self._stream_ticks += 1
+            if self._stream_ticks >= self._stream.chunk_steps:
+                self._submit_chunk()
+
+    def _restart_step_index(self) -> None:
+        """Make the current physics step the first step of the next indexed episode."""
+        if self.cfg.stream_recorder_factory is not None:
+            self._step_origin = self._env.sim.get_physics_step_count()
+
+    def _submit_chunk(self) -> None:
+        """Hand every sample buffered since the last block to the streaming writer."""
+        assert self._stream is not None
+        # Each field has its own cadence, including reset-only and control-rate fields.
+        block = {field.name: field.single_env_samples() for field in self._fields if field.upper_bound}
+        self._stream.submit(block, self.cfg.dataset_compression, self._sample_steps)
+        self._sample_steps = {}
+        for field in self._fields:
+            field.reset(None)
+        self._stream_ticks = 0
 
     def record_pre_reset(self, env_ids: Sequence[int] | slice | None, force_export_or_skip=None) -> None:
         """Trigger recorder terms for pre-reset functions.
@@ -420,6 +487,19 @@ class RecorderManager(ManagerBase):
             key, value = term.record_post_reset(env_ids)
             self.add_to_episodes(key, value, env_ids)
 
+    def set_recording_metadata(self, metadata: dict) -> None:
+        """Persist file-wide application metadata before collecting samples.
+
+        The HDF5 handler stores this JSON-compatible dictionary in the "recording" entry
+        of the data group's env_args attribute. Episode exports preserve this entry.
+        """
+        if self._stream is not None:
+            self._stream.drain()
+        for handler in (self._dataset_file_handler, self._failed_episode_dataset_file_handler):
+            if handler is not None:
+                handler.add_env_args({"recording": metadata})
+                handler.flush()
+
     def get_ep_meta(self) -> dict:
         """Get the episode metadata."""
         if not hasattr(self._env.cfg, "get_ep_meta"):
@@ -472,6 +552,25 @@ class RecorderManager(ManagerBase):
                 duplicates = [x for i, x in enumerate(demo_ids) if demo_ids.index(x) != i]
                 raise ValueError(f"demo_ids must be unique. Found duplicates: {list(set(duplicates))}")
 
+        if self._stream is not None:
+            if not len(env_ids):
+                return
+            if len(env_ids) != 1 or int(env_ids[0]) != 0:
+                raise ValueError("Streaming requires environment 0.")
+            self._submit_chunk()
+            self._stream.drain()
+            if self._stream.has_samples:
+                success = int(self._success[0].item())
+                self._stream.add_env_args(self.get_ep_meta())
+                published = self._stream.publish(
+                    demo_ids[0] if demo_ids is not None else None, None if success < 0 else bool(success)
+                )
+                if published:
+                    self._exported_counts[int(success == 1)] += 1
+            self._reset_buffers(None)
+            self._restart_step_index()
+            return
+
         present = torch.zeros(self._env.num_envs, dtype=torch.bool, device=self._env_ids.device)
         for field in self._fields:
             present |= (field.lengths > 0).to(present.device)
@@ -515,12 +614,20 @@ class RecorderManager(ManagerBase):
         # Do nothing if no active recorder terms are provided
         if len(self.active_terms) == 0:
             return
-        if self._dataset_file_handler is not None:
-            if self.cfg.export_in_close:
-                self.export_episodes()
-            self._dataset_file_handler.close()
-        if self._failed_episode_dataset_file_handler is not None:
-            self._failed_episode_dataset_file_handler.close()
+        try:
+            if self._dataset_file_handler is not None:
+                try:
+                    if self.cfg.export_in_close:
+                        self.export_episodes()
+                finally:
+                    handler = self._dataset_file_handler
+                    self._dataset_file_handler = None
+                    handler.close()
+        finally:
+            if self._failed_episode_dataset_file_handler is not None:
+                handler = self._failed_episode_dataset_file_handler
+                self._failed_episode_dataset_file_handler = None
+                handler.close()
 
     """
     Helper functions.
@@ -543,6 +650,7 @@ class RecorderManager(ManagerBase):
             # skip non-term settings
             if term_name in [
                 "dataset_file_handler_class_type",
+                "stream_recorder_factory",
                 "dataset_filename",
                 "dataset_export_dir_path",
                 "dataset_export_mode",
@@ -619,6 +727,16 @@ class _RecorderField:
         else:
             self.lengths[worlds] = indices + 1
         self.upper_bound += 1
+
+    def single_env_samples(self) -> torch.Tensor:
+        """Return a view of the samples of a single-environment field since its last full reset.
+
+        With one environment every append advances the same index, so the host upper bound is the
+        exact sample count and no device read is needed.
+        """
+        if self.data.shape[1] != 1:
+            raise RuntimeError(f"Recorder field '{self.name}' holds more than one environment.")
+        return self.data[: self.upper_bound, 0]
 
     def reset(self, env_ids: Sequence[int] | torch.Tensor | slice | None) -> None:
         if env_ids is None or (isinstance(env_ids, slice) and env_ids == slice(None)):

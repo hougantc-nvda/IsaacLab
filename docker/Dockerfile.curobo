@@ -99,6 +99,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
  && rm -rf /tmp/curobo /tmp/locked.txt
 
 COPY source/ source/
+# The test extra installs this checkout-only tool from its path.
+COPY tools/episode_io/ tools/episode_io/
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --inexact ${IMAGE_EXTRAS} --no-install-package imageio-ffmpeg
 

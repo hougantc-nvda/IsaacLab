@@ -544,6 +544,12 @@ class ManagerBasedEnv:
             self.action_manager, self.scene
         )
         self._physics_handles_decimation = self.sim.backend_manager.handles_decimation()
+        # Backend-run actuators can take over decimation even when actions stay in the loop.
+        if self._physics_handles_decimation and self.recorder_manager.records_physics_steps:
+            raise RuntimeError(
+                "Recorder terms that sample every physics step need the environment's decimation loop, but the"
+                " physics backend runs it (for example with Newton actuators)."
+            )
 
     def step(self, action: torch.Tensor) -> tuple[VecEnvObs, dict]:
         """Execute one time-step of the environment's dynamics.
