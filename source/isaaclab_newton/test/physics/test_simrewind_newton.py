@@ -20,10 +20,14 @@ WORLDS = 4
 pytestmark = [pytest.mark.integration, pytest.mark.parametrize("device", test_devices(DeviceScope.CUDA))]
 
 
-def _scene(device, mode=wp.DeterministicMode.RUN_TO_RUN):
+def _scene(device, mode=wp.DeterministicMode.RUN_TO_RUN, *, visual_shape=False, half_height=0.1):
     base = newton.ModelBuilder()
     box = base.add_body(xform=wp.transform((0.0, 0.0, 0.11), wp.quat_identity()))
-    base.add_shape_box(body=box, hx=0.1, hy=0.1, hz=0.1)
+    if visual_shape:
+        # Massless and non-colliding, added first so that it shifts the index of every later shape.
+        visual = newton.ModelBuilder.ShapeConfig(density=0.0, has_shape_collision=False, has_particle_collision=False)
+        base.add_shape_box(body=box, hx=0.1, hy=0.1, hz=0.1, cfg=visual)
+    base.add_shape_box(body=box, hx=0.1, hy=0.1, hz=half_height)
     base.add_ground_plane()
     builder = newton.ModelBuilder()
     builder.replicate(base, copy_count=WORLDS, spacing=(0.0, 0.0, 0.0), separate_worlds=True)
@@ -146,6 +150,25 @@ def test_invalid_source_cannot_be_hidden_by_valid_parent_or_unselected_row(devic
     ordinary = SimRewind(NewtonRewindBackend(adapter, state, control))
     with pytest.raises(NotImplementedError, match="fan-out"):
         ordinary.restore_worlds([(ordinary.capture(0), 1)] * WORLDS)
+
+
+def test_visual_only_shapes_do_not_change_checkpoint_compatibility(device):
+    """A checkpoint restores into a scene that also loaded visual shapes, but not into different physics."""
+    solver, state, _, control = _scene(device)
+    names = solver.mj_model.names
+    saved = MuJoCoWarpCheckpoint(solver).capture(state, control)
+    expected = {name: value.numpy().tobytes() for name, value in saved.items()}
+
+    solver, state, _, control = _scene(device, visual_shape=True)
+    assert solver.mj_model.names != names  # the visual shape renamed the collision geoms
+    state.joint_q.fill_(0.5)
+    adapter = MuJoCoWarpCheckpoint(solver)
+    adapter.restore(state, control, saved)
+    assert {name: value.numpy().tobytes() for name, value in adapter.capture(state, control).items()} == expected
+
+    solver, state, _, control = _scene(device, half_height=0.12)
+    with pytest.raises(ValueError, match="model or runtime"):
+        MuJoCoWarpCheckpoint(solver).restore(state, control, saved)
 
 
 def test_fast_mode_is_explicit_and_graph_capture_is_rejected(device):

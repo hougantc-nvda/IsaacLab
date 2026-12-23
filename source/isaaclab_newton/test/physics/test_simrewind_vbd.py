@@ -45,10 +45,15 @@ class _Scene:
     Optionally, a two-link pendulum with a driven, limited revolute joint swings beside them.
     """
 
-    def __init__(self, device, *, cable=True, cloth=True, hinge=False, worlds=1, cloth_mass=0.01, **solver_kwargs):
+    def __init__(
+        self, device, *, cable=True, cloth=True, hinge=False, worlds=1, cloth_mass=0.01, extra_box=None, **solver_kwargs
+    ):
         base = newton.ModelBuilder()
         base.default_shape_cfg.ke = 1.0e5
         base.default_shape_cfg.mu = 0.5
+        if extra_box is not None:
+            # A static box added first, so that it shifts the index of every later shape.
+            base.add_shape_box(-1, hx=0.05, hy=0.05, hz=0.05, cfg=extra_box)
         if hinge:
             upper = base.add_link(xform=wp.transform((0.0, 1.0, 1.0), wp.quat_identity()), mass=1.0)
             base.add_shape_box(upper, hx=0.2, hy=0.05, hz=0.05)
@@ -225,6 +230,26 @@ def test_invalid_checkpoints_are_rejected_before_writing(device):
     del poisoned["vbd.joint_lambda_lin"]
     with pytest.raises(ValueError, match="Incompatible checkpoint fields"):
         adapter.restore(scene.state, scene.control, poisoned)
+
+
+def test_visual_only_shapes_do_not_change_checkpoint_compatibility(device):
+    """A checkpoint restores into a scene that also loaded a visual shape, but not into one with another collider."""
+    scene = _Scene(device)
+    scene.step(10)
+    saved = VBDCheckpoint(scene.solver).capture(scene.state, scene.control)
+    expected = {name: value.numpy().tobytes() for name, value in saved.items()}
+
+    visual = newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=False)
+    drawn = _Scene(device, extra_box=visual)
+    assert drawn.model.shape_count == scene.model.shape_count + 1
+    adapter = VBDCheckpoint(drawn.solver)
+    adapter.restore(drawn.state, drawn.control, saved)
+    restored = adapter.capture(drawn.state, drawn.control)
+    assert {name: value.numpy().tobytes() for name, value in restored.items()} == expected
+
+    obstacle = _Scene(device, extra_box=newton.ModelBuilder.ShapeConfig())
+    with pytest.raises(ValueError, match="Incompatible checkpoint model"):
+        VBDCheckpoint(obstacle.solver).restore(obstacle.state, obstacle.control, saved)
 
 
 def test_hinge_resumes_exactly(device):

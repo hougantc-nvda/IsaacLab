@@ -24,6 +24,21 @@ def _check_storage(fields: dict[str, wp.array]) -> None:
             raise ValueError(f"Insufficient checkpoint storage: {name}")
 
 
+def _hash_numeric_fields(digest, struct) -> None:
+    """Hash the sizes and numeric arrays of a MuJoCo struct, leaving out its name and path tables.
+
+    Newton names each geom after its shape index, which shifts when a scene also loads its
+    visual-only shapes, and paths point at local asset files. Neither is read by physics.
+    """
+    for name in sorted(dir(struct)):
+        if name.startswith("_") or "name" in name or "path" in name or name == "nbuffer":
+            continue
+        value = getattr(struct, name)
+        if isinstance(value, (np.ndarray, int, float)):
+            digest.update(name.encode())
+            digest.update(np.asarray(value).tobytes())
+
+
 class MuJoCoWarpCheckpoint:
     """Capture solver integration state through the existing MuJoCo Warp state API.
 
@@ -58,10 +73,9 @@ class MuJoCoWarpCheckpoint:
 
     def _signature(self):
         model = self.solver.mj_model
-        model_bytes = np.empty(self.mujoco.mj_sizeModel(model), dtype=np.uint8)
-        self.mujoco.mj_saveModel(model, None, model_bytes)
-        digest = hashlib.sha256(model_bytes)
-        # Keep the v1 wire signature readable by existing recordings.
+        digest = hashlib.sha256()
+        for struct in (model, model.opt, model.stat):
+            _hash_numeric_fields(digest, struct)
         digest.update(
             str(
                 (
@@ -214,6 +228,10 @@ class VBDCheckpoint:
             str((newton.__version__, wp.__version__, self.repeatable, settings, counts)).encode()
         )
         self._hash_arrays(self._fixed, self._TOPOLOGY)
+        if model.shape_count:
+            # A scene loads its visual-only shapes only when something draws it. VBD never collides with them.
+            collides = newton.ShapeFlags.COLLIDE_SHAPES | newton.ShapeFlags.COLLIDE_PARTICLES
+            self._fixed.update(model.shape_body.numpy()[model.shape_flags.numpy() & collides != 0].tobytes())
 
     _SETTINGS = (
         "iterations",
@@ -229,13 +247,12 @@ class VBDCheckpoint:
         "rigid_joint_linear_kd",
         "rigid_joint_angular_kd",
     )
-    _COUNTS = ("world_count", "particle_count", "body_count", "joint_count", "joint_dof_count", "shape_count")
+    _COUNTS = ("world_count", "particle_count", "body_count", "joint_count", "joint_dof_count")
     _TOPOLOGY = (
         "tri_indices",
         "edge_indices",
         "tet_indices",
         "spring_indices",
-        "shape_body",
         "joint_type",
         "joint_parent",
         "joint_child",
