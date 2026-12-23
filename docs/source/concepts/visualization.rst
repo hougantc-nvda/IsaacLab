@@ -252,6 +252,8 @@ Visualizer Overview
       **Visualizer-specific features:**
 
       - **Pause Rendering**, **Pause Simulation**, and **Reset Episode** ImGui controls
+      - **Record Physics**, **Load Take** and a **Frame** slider that scrubs recorded physics and resumes
+        from an earlier frame, see below (Newton solvers with checkpoints only)
       - Rigid-body dragging via right-click, see right (Newton solvers only)
       - Adjustable render update frequency
 
@@ -272,6 +274,30 @@ Visualizer Overview
 
       Try :ref:`Domino cascade <interactive-demo-dominoes>` for a compact 24-slab version running
       locally in the browser, with friction and a repeatable toppling pulse.
+
+      **Physics recording**
+
+      **Record Physics** in the Simulation section keeps the physics state of every environment after each
+      displayed step, in device memory. Once frames exist, dragging the **Frame** slider holds the simulation and
+      puts an earlier state back in the OpenGL view, and **Resume Simulation** continues from the frame shown,
+      replacing the frames after it. Scrubbing while recording is stopped first keeps the live state as the last
+      frame. The frames use at most 512 MiB and 10,000 frames; the oldest is dropped beyond that.
+
+      **Load Take** opens a take recorded earlier with ``NewtonCheckpointRecorder`` and scrubs it the same way.
+      Type an HDF5 recording file, a directory holding ``episodes.hdf5``, a LeRobot take or a LeRobot recording
+      session (its first take; LeRobot needs the ``episode_io`` package). The window replaces its frames with the
+      take's rows, one per physics tick, holds the simulation at the take's first frame, and reads each row from
+      the file when it is restored. The running scene must be the one the take was recorded from, with one
+      environment and the same model, solver settings and runtime; another take is refused and leaves the
+      simulation as it was. With the recorded commands and a deterministic solver mode, resuming from a frame
+      reproduces the take's later frames bit for bit.
+
+      A frame restores physics only. Episode counters, commands, controllers, sensors and policy memory keep
+      their current values, so a resumed task continues its current episode from the earlier physics state.
+      Recording needs a solver that Newton checkpoints cover (see :ref:`newton-backend`): MuJoCo Warp, standalone
+      VBD, or proxy-coupled MuJoCo Warp and VBD, without Newton actuators. Otherwise the button is greyed out
+      and its tooltip says why. Scripts reach the same frames through ``NewtonGLVisualizer.timeline`` and its
+      ``load_take()``.
 
       **RTX rendering**
 
