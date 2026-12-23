@@ -80,10 +80,39 @@ def create_ovstage(name: str) -> ovstage.Stage:
     Returns:
         The created :class:`ovstage.Stage`.
     """
-    config = ovstage.StageConfig(
-        runtime_default_hierarchy_computation_model=ovstage.HierarchyComputationModel.GPU_INCREMENTAL
-    )
+    hierarchy = ovstage.HierarchyComputationModel
+    model = hierarchy.GPU_INCREMENTAL if wp.is_cuda_available() else hierarchy.CPU_INCREMENTAL
+    config = ovstage.StageConfig(runtime_default_hierarchy_computation_model=model)
     return ovstage.Stage(name, config=config)
+
+
+@contextlib.contextmanager
+def bind_world_transforms(scene: OvstageBackend, paths: Sequence[str]) -> Iterator[ovstage.Query]:
+    """Bind bodies in publication order. Their matrices already include all parent transforms."""
+    with scene.query(paths) as binding:
+        scene.stage.write_attribute(
+            binding,
+            "omni:resetXformStack",
+            ordinal=scene.ordinal,
+            tensors=np.ones(len(paths), dtype=np.bool_),
+            is_array=False,
+        ).wait()
+        yield binding
+
+
+def write_world_transforms(
+    scene: OvstageBackend, binding: ovstage.Query, matrices: wp.array, *, cuda_stream: int | None = None
+) -> None:
+    """Publish the scene-data provider's transposed, scaled world matrices at the pending ordinal."""
+    scene.stage.write_attribute(
+        binding,
+        "omni:xform",
+        ordinal=scene.ordinal,
+        tensors=xform_tensor_from_warp(matrices),
+        is_array=False,
+        semantic=ovstage.AttributeSemantic.MATRIX,
+        cuda_stream=cuda_stream,
+    ).wait()
 
 
 def xform_tensor_from_numpy(xforms: np.ndarray) -> ovstage.DLTensor:

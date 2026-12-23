@@ -99,8 +99,10 @@ from isaaclab_ov.renderers.ovrtx_usd import (
 from isaaclab_ov.renderers.visual_materials import OVRTXVisualMaterialWriter
 from isaaclab_ov.stage import (
     OvstageBackendCfg,
+    bind_world_transforms,
     export_stage_to_string,
     points_tensor_from_warp,
+    write_world_transforms,
     xform_tensor_from_numpy,
     xform_tensor_from_warp,
 )
@@ -912,16 +914,8 @@ class OVRTXRenderer(BaseRenderer):
         if any(path in scales_by_path for path in object_paths):
             scales = [scales_by_path.get(path, (1.0, 1.0, 1.0)) for path in object_paths]
             self._object_scales = wp.array(scales, dtype=wp.vec3f, device=self._device)
-        reset_xforms = np.ones(len(object_paths), dtype=np.bool_)
         if self.backend.cfg.use_ovstage:
-            self._object_xform_binding = self._bindings.enter_context(self.scene.query(object_paths))
-            self.scene.stage.write_attribute(
-                self._object_xform_binding,
-                "omni:resetXformStack",
-                ordinal=self.scene.ordinal,
-                tensors=reset_xforms,
-                is_array=False,
-            ).wait()
+            self._object_xform_binding = self._bindings.enter_context(bind_world_transforms(self.scene, object_paths))
         else:
             self._object_xform_binding = self.backend.renderer.bind_attribute(
                 prim_paths=object_paths,
@@ -933,7 +927,9 @@ class OVRTXRenderer(BaseRenderer):
                 raise RuntimeError("Failed to create OVRTX object bindings")
             self._bindings.callback(self._object_xform_binding.unbind)
             self.backend.renderer.write_attribute(
-                prim_paths=object_paths, attribute_name="omni:resetXformStack", tensor=reset_xforms
+                prim_paths=object_paths,
+                attribute_name="omni:resetXformStack",
+                tensor=np.ones(len(object_paths), dtype=np.bool_),
             )
 
     def _setup_geometry_bindings(self) -> None:
@@ -2012,15 +2008,7 @@ class OVRTXRenderer(BaseRenderer):
         if self.backend.cfg.use_ovstage:
             # The write waits for consumption; the producing CUDA stream orders access to the
             # borrowed buffer.
-            self.scene.stage.write_attribute(
-                binding,
-                "omni:xform",
-                ordinal=self.scene.ordinal,
-                tensors=xform_tensor_from_warp(matrices),
-                is_array=False,
-                semantic=ovstage.AttributeSemantic.MATRIX,
-                cuda_stream=stream.cuda_stream or 1,
-            ).wait()
+            write_world_transforms(self.scene, binding, matrices, cuda_stream=stream.cuda_stream or 1)
         elif asynchronous:
             self._transform_writes.submit(binding, matrices, stream)
         else:

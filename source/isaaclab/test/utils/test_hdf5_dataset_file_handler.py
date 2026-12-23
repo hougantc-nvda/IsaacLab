@@ -215,3 +215,21 @@ def test_write_and_load_episode(tmp_path, device):
     assert loaded_episode.get_next_action() is None
 
     dataset_file_handler.close()
+
+
+def test_num_samples_counts_actions_only(tmp_path):
+    """num_samples is the action count, and zero for an episode without actions, whatever else it holds."""
+    path = str(tmp_path / "episodes.hdf5")
+    handler = HDF5DatasetFileHandler()
+    handler.create(path)
+    with_actions, without_actions = EpisodeData(), EpisodeData()
+    with_actions.data = {"actions": torch.zeros(2, 3), "obs": {"camera": torch.zeros(5, 4)}}
+    without_actions.data = {"obs": {"camera": torch.zeros(5, 4)}}
+    handler.write_episode(with_actions)
+    handler.write_episode(without_actions)
+    handler.close()
+    with h5py.File(path) as file:
+        assert file["data/demo_0"].attrs["num_samples"] == 2
+        assert file["data/demo_1"].attrs["num_samples"] == 0
+        assert file["data"].attrs["total"] == 2
+        assert "toc" not in file["data/demo_0"].attrs

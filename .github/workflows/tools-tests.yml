@@ -13,6 +13,7 @@ on:
       - "conftest.py"
       - "tools/*.py"
       - "tools/performance_regression/**"
+      - "tools/episode_io/**"
       - "docker/test/requirements.txt"
       - "tools/performance_regression_thresholds.json"
       # Shared CI action helpers and their co-located tests.
@@ -60,6 +61,14 @@ jobs:
           .github/actions/_lib/test_registry_credential_fallback.py
           .github/actions/_lib/test_performance_workflow.py
           .github/actions/upload-omni-github-test-results/test_junit_to_omni_github_results.py -v --noconftest
+
+      # The standalone episode_io tests; its LeRobot round trips skip without the optional lerobot extra.
+      - name: Test episode_io
+        env:
+          PYTHONPATH: tools/episode_io
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/actions/_lib/with-python-package-retries.sh" python3 -m pip install numpy
+          python3 -m pytest tools/episode_io/tests -v --noconftest
 
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:

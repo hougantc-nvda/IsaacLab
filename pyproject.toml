@@ -139,6 +139,8 @@ test = [
     "flaky",
     # numba subclasses coverage.types.Tracer at import; >=7.6.1 restores that shim
     "coverage>=7.6.1",
+    # Checkout-only timed-array tool (tools/episode_io) used by the indexed recorder tests.
+    "episode-io[hdf5]",
 ]
 
 # Everything a contributor needs: the test suite plus the documentation toolchain.
@@ -479,6 +481,7 @@ ovrtx = { index = "pypi-public" }
 ovstage = { index = "pypi-public" }
 physx-usd-schemas = { index = "pypi-public" }
 isaaclab = { path = "source/isaaclab", editable = true }
+episode-io = { path = "tools/episode_io", editable = true }
 "isaaclab-assets" = { path = "source/isaaclab_assets", editable = true }
 "isaaclab-contrib" = { path = "source/isaaclab_contrib", editable = true }
 "isaaclab-experimental" = { path = "source/isaaclab_experimental", editable = true }

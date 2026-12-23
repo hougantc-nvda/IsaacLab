@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from isaaclab.envs.manager_based_env import _physics_can_handle_actions
+from isaaclab.envs.manager_based_env import ManagerBasedEnv, _physics_can_handle_actions
 
 pytestmark = pytest.mark.unit
 
@@ -48,3 +48,19 @@ def _env(*, render_interval=2, records_physics_steps=False, lazy_sensor_update=F
 def test_physics_handles_actions_only_when_nothing_runs_between_physics_steps(env, handled):
     """Renders, per-physics-step recorders and sensors sampled within an environment step keep actions in the loop."""
     assert _physics_can_handle_actions(env) is handled
+
+
+@pytest.mark.parametrize("records_physics_steps", [False, True])
+def test_backend_decimation_rejects_per_physics_step_recorders(records_physics_steps):
+    """Backend-run actuators may own decimation even when actions stay in the environment loop."""
+    env = _env(records_physics_steps=records_physics_steps)
+    env.sim = SimpleNamespace(
+        backend_manager=SimpleNamespace(handle_actions=lambda *_: False, handles_decimation=lambda: True)
+    )
+    env.action_manager = None
+    if records_physics_steps:
+        with pytest.raises(RuntimeError, match="every physics step"):
+            ManagerBasedEnv._handle_physics_actions(env)
+    else:
+        ManagerBasedEnv._handle_physics_actions(env)
+        assert env._physics_handles_decimation and not env._physics_handles_actions

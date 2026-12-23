@@ -53,6 +53,18 @@ def _open_non_inheritable(file_path: str, mode: str):
     return file
 
 
+def longest_field_length(group) -> int:
+    """Return the sample count of the longest dataset below an HDF5 group, or zero if it has none."""
+    lengths = [0]
+
+    def collect(_name, node):
+        if hasattr(node, "shape") and node.shape:
+            lengths.append(node.shape[0])
+
+    group.visititems(collect)
+    return max(lengths)
+
+
 class HDF5DatasetFileHandler(DatasetFileHandlerBase):
     """HDF5 dataset file handler for storing and loading episode data."""
 
@@ -74,6 +86,9 @@ class HDF5DatasetFileHandler(DatasetFileHandlerBase):
             raise
         self._demo_count = len(self._hdf5_data_group)
 
+    create_mode = "w"
+    """HDF5 create mode; specialized recorders may select exclusive creation (``x``)."""
+
     def create(self, file_path: str, env_name: str | None = None):
         """Create a new dataset file."""
         if self._hdf5_file_stream is not None:
@@ -83,7 +98,7 @@ class HDF5DatasetFileHandler(DatasetFileHandlerBase):
         dir_path = os.path.dirname(file_path)
         if dir_path:
             os.makedirs(dir_path, exist_ok=True)
-        self._hdf5_file_stream = _open_non_inheritable(file_path, "w")
+        self._hdf5_file_stream = _open_non_inheritable(file_path, self.create_mode)
 
         # Set the dataset format version
         self._hdf5_file_stream.attrs["format_version"] = DATASET_FORMAT_VERSION
@@ -234,7 +249,6 @@ class HDF5DatasetFileHandler(DatasetFileHandlerBase):
         h5_episode_group = self._hdf5_data_group.create_group(episode_group_name)
         try:
             compression = {"compression": "gzip", "compression_opts": 2} if dataset_compression else {}
-            h5_episode_group.attrs["num_samples"] = len(episode.data.get("actions", ()))
 
             if episode.seed is not None:
                 h5_episode_group.attrs["seed"] = episode.seed
@@ -254,11 +268,56 @@ class HDF5DatasetFileHandler(DatasetFileHandlerBase):
             for key, value in episode.data.items():
                 create_dataset_helper(h5_episode_group, key, value)
 
+            h5_episode_group.attrs["num_samples"] = self._episode_sample_count(h5_episode_group)
+            self._write_episode_toc(h5_episode_group)
             self._hdf5_data_group.attrs["total"] += h5_episode_group.attrs["num_samples"]
         except BaseException:
             del self._hdf5_data_group[episode_group_name]
             raise
         self._demo_count += 1
+
+    def _episode_sample_count(self, group) -> int:
+        """Return the number of control samples in an episode group.
+
+        This follows the robomimic convention: the action count, or zero for an episode
+        without actions. Handlers for action-less recordings may override it, for example
+        with :func:`longest_field_length`.
+        """
+        return len(group["actions"]) if "actions" in group else 0
+
+    write_toc = False
+    """Opt in to a per-episode tensor inventory, independent of application metadata."""
+
+    def _write_episode_toc(self, group) -> None:
+        """Store the layout and stored size of every dataset of an opted-in episode.
+
+        Flush compressed chunks before querying physical payload sizes. Metadata and
+        file overhead are excluded. Fields are grouped by their top-level name.
+        """
+        if not self.write_toc:
+            return
+        self.flush()
+        lanes = {}
+
+        def index(path, node):
+            if not hasattr(node, "shape"):
+                return
+            lane = lanes.setdefault(path.split("/", 1)[0], {"fields": {}, "stored_bytes": 0})
+            size = node.id.get_storage_size()
+            lane["fields"][path] = {
+                "shape": list(node.shape),
+                "dtype": str(node.dtype),
+                "compression": node.compression,
+                "stored_bytes": size,
+            }
+            lane["stored_bytes"] += size
+
+        group.visititems(index)
+        for lane in lanes.values():
+            counts = {field["shape"][0] if field["shape"] else None for field in lane["fields"].values()}
+            lane["samples"] = counts.pop() if len(counts) == 1 else None
+        toc = {"version": 1, "lanes": lanes, "stored_bytes": sum(lane["stored_bytes"] for lane in lanes.values())}
+        group.attrs["toc"] = json.dumps(toc, separators=(",", ":"))
 
     def flush(self):
         """Flush the episode data to disk."""

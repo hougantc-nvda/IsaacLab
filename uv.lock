@@ -892,6 +892,31 @@ wheels = [
 ]
 
 [[package]]
+name = "episode-io"
+version = "0.1.0"
+source = { editable = "tools/episode_io" }
+dependencies = [
+    { name = "numpy" },
+]
+
+[package.optional-dependencies]
+hdf5 = [
+    { name = "h5py" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "h5py", marker = "extra == 'hdf5'", specifier = ">=3.8" },
+    { name = "huggingface-hub", marker = "extra == 'lerobot'", specifier = ">=1.31,<2" },
+    { name = "lerobot", extras = ["dataset"], marker = "extra == 'lerobot'", specifier = "==0.7.1" },
+    { name = "numpy" },
+    { name = "ovannotators", marker = "extra == 'ovannotators'", specifier = "==0.3.0" },
+    { name = "pyarrow", marker = "extra == 'lerobot'", specifier = ">=21,<30" },
+    { name = "pyarrow", marker = "extra == 'parquet'", specifier = ">=21,<30" },
+]
+provides-extras = ["ovannotators", "hdf5", "parquet", "lerobot"]
+
+[[package]]
 name = "etils"
 version = "1.13.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1677,6 +1702,7 @@ all = [
 dev = [
     { name = "autodocsumm" },
     { name = "coverage" },
+    { name = "episode-io", extra = ["hdf5"] },
     { name = "flaky" },
     { name = "junitparser" },
     { name = "myst-parser" },
@@ -1793,6 +1819,7 @@ teleop = [
 ]
 test = [
     { name = "coverage" },
+    { name = "episode-io", extra = ["hdf5"] },
     { name = "flaky" },
     { name = "junitparser" },
     { name = "pytest" },
@@ -1831,6 +1858,7 @@ requires-dist = [
     { name = "diffusers", marker = "extra == 'rlinf'", specifier = ">=0.35.0" },
     { name = "dm-tree", marker = "extra == 'rlinf'", specifier = ">=0.1.8" },
     { name = "einops" },
+    { name = "episode-io", extras = ["hdf5"], marker = "extra == 'test'", editable = "tools/episode_io" },
     { name = "fast-simplification", specifier = ">=0.1.11" },
     { name = "filelock" },
     { name = "flaky", marker = "extra == 'test'" },
